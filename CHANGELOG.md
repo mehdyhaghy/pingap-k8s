@@ -7,6 +7,12 @@ patch times ten plus our own release number, which keeps every version valid sem
 0.17.0 gives 0.17.0 to 0.17.9, Pingap 0.17.1 gives 0.17.10 to 0.17.19, and Pingap 0.16.2 gave
 0.16.20 to 0.16.29 as before. 0.16.21 was never released; its entries are part of this release.
 
+- Gateway API: HTTPRoute `retry.codes` works. A rule with codes is no longer dropped; its
+  location gets Pingap 0.17.0's `retry_status_codes`, so an idempotent request (GET, HEAD, PUT,
+  DELETE, OPTIONS, TRACE) that gets one of those statuses is retried on another backend, up to
+  `attempts` times. A POST or PATCH is not retried on a status. `HTTPRouteRetryCodes` is not
+  claimed: the request timeout stops new retries but does not end one that runs past it with a
+  504.
 - Pingap 0.17.0 is the quickstart default and the version the e2e and conformance suites run
   against. Pingap 0.17.0 runs HTTP/2 upstreams (gRPC) with up to 100 streams per connection
   instead of 1 by default.

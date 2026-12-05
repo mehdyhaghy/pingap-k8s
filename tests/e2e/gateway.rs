@@ -1,4 +1,4 @@
-//! The end-to-end tests 19–32 and 34–40 of the Gateway API provider, one test function each.
+//! The end-to-end tests 19–32 and 34–41 of the Gateway API provider, one test function each.
 //! Tests 36, 37 and 40 (certificates from cert-manager) skip unless scripts/e2e-up.sh installed
 //! cert-manager (`E2E_CERT_MANAGER=1`). Test 38 restarts the Pingap pods onto a generated
 //! server; test 39 swaps in the Experimental-channel HTTPRoute CRD and restores the
@@ -543,9 +543,22 @@ impl Front {
         path: &str,
         n: usize,
     ) -> anyhow::Result<Vec<(u16, String)>> {
+        self.sample_method("GET", port, host, path, n).await
+    }
+
+    /// [`Front::sample`] with another method (a POST sends a small body).
+    async fn sample_method(
+        &self,
+        method: &str,
+        port: u16,
+        host: &str,
+        path: &str,
+        n: usize,
+    ) -> anyhow::Result<Vec<(u16, String)>> {
+        let data = if method == "POST" { "-d x " } else { "" };
         let script = format!(
             "i=0; while [ $i -lt {n} ]; do \
-               code=$(curl -s -k -m 5 --resolve '{resolve}' -o /tmp/e2e-gw-body -w '%{{http_code}}' '{scheme}://{host}:{port}{path}'); \
+               code=$(curl -s -k -m 5 -X {method} {data}--resolve '{resolve}' -o /tmp/e2e-gw-body -w '%{{http_code}}' '{scheme}://{host}:{port}{path}'); \
                b=$(head -c 200 /tmp/e2e-gw-body | tr -d '\\n '); echo \"$code ${{b:--}}\"; i=$((i+1)); \
              done",
             resolve = self.resolve(host, port),
@@ -3888,6 +3901,140 @@ async fn e2e_40_cert_manager_listener_set() {
         assert_eq!((r.status, r.serial.as_deref()), (200, Some(after.serial.as_str())), "{r:?}");
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------------------
+// 41. Retries on a response status
+// ---------------------------------------------------------------------------------------
+
+/// Service `t41` selects two agnhost pods: `t41-good` answers `NOW: <time>` on any
+/// path, `t41-bad` answers every request with a 503 (`--http-override`). Route `t41`
+/// sends `/retry` to it with `retry: {codes: [503], attempts: 1}` and `/plain` without
+/// a retry. The location of `/retry` gets `retry_status_codes = "503"`; through `/plain`
+/// some GETs get the 503, through `/retry` every GET is retried to the good pod and gets
+/// a 200. A POST is not idempotent: Pingap does not retry it, so some POSTs through
+/// `/retry` still get the 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_41_retry_codes() {
+    const T: &str = "e2e_41";
+    const AGNHOST: &str = "registry.k8s.io/e2e-test-images/agnhost:2.66.1";
+    const SAMPLE: usize = 20;
+    let Some(env) = Env::setup("e2e_41_retry_codes").await else {
+        return;
+    };
+    let ns = env.app_namespace.clone();
+    let host = "t41.example.com";
+    let objs = [
+        obj("deployment", &ns, "t41-good"),
+        obj("deployment", &ns, "t41-bad"),
+        obj("service", &ns, "t41"),
+        obj(GATEWAYS, &ns, "t41"),
+        obj(ROUTES, &ns, "t41"),
+    ];
+    ready(&env).await;
+    with_objects(&env, &objs, async {
+        // Both Deployments carry `app: t41`, which the Service selects.
+        let pod = |name: &str, args: Vec<&str>| {
+            let mut d = deployment(
+                &ns,
+                name,
+                json!({
+                    "name": "agnhost", "image": AGNHOST, "args": args,
+                    "ports": [{ "name": "http", "containerPort": 8080 }],
+                    "readinessProbe": { "tcpSocket": { "port": 8080 }, "periodSeconds": 1 },
+                    "resources": { "requests": { "cpu": "10m", "memory": "16Mi" } },
+                }),
+                json!([]),
+            );
+            d["spec"]["template"]["metadata"]["labels"]["app"] = json!("t41");
+            d["spec"]["selector"]["matchLabels"]["app"] = json!("t41");
+            d
+        };
+        apply(
+            &env,
+            &list(vec![
+                pod("t41-good", vec!["netexec", "--http-port=8080"]),
+                pod(
+                    "t41-bad",
+                    vec!["netexec", "--http-port=8080", "--http-override=/echo?msg=bad&code=503"],
+                ),
+                service(&ns, "t41", json!([{ "name": "http", "port": 8080, "targetPort": "http" }])),
+                gateway(&ns, "t41", vec![http_listener("http", host)]),
+                route(&ns, "t41", json!([{ "name": "t41" }]), &[host], json!([
+                    {
+                        "matches": [prefix("/retry")],
+                        "retry": { "codes": [503], "attempts": 1 },
+                        "backendRefs": [{ "name": "t41", "port": 8080 }],
+                    },
+                    { "matches": [prefix("/plain")], "backendRefs": [{ "name": "t41", "port": 8080 }] },
+                ])),
+            ]),
+        )
+        .await
+        .unwrap();
+        for name in ["t41-good", "t41-bad"] {
+            k8s::wait_deployment_rolled_out(&env.client, &ns, name, TRAFFIC_WAIT)
+                .await
+                .unwrap();
+        }
+        wait_route(&env, &ns, "t41", "t41", &[("Accepted", "True", "Accepted"), ("ResolvedRefs", "True", "ResolvedRefs")]).await;
+
+        let dir = format!("{}/locations/", env.etcd.prefix());
+        let mut stored = Vec::new();
+        for name in route_locations(&env, &ns, "t41").await.unwrap() {
+            let kv = env.etcd.get(&format!("{dir}{name}.toml")).await.unwrap().unwrap();
+            stored.push(kv.value);
+        }
+        let with_codes: Vec<&String> =
+            stored.iter().filter(|v| v.contains("retry_status_codes = \"503\"")).collect();
+        println!("[{T}] locations with retry_status_codes: {} of {}", with_codes.len(), stored.len());
+        assert_eq!(with_codes.len(), 1, "{stored:?}");
+        assert!(with_codes[0].contains("max_retries = 1"), "{}", with_codes[0]);
+
+        let front = Front::new(&env).await.unwrap();
+        // Both pods are in the upstream: without a retry, some requests get the 503.
+        let plain = wait_for("both pods answer through /plain", TRAFFIC_WAIT, POLL, || async {
+            let sample = front.sample(HTTP_PORT, host, "/plain/x", SAMPLE).await?;
+            let ok = sample.iter().any(|(c, b)| *c == 200 && b.starts_with("NOW:"));
+            let bad = sample.iter().any(|(c, b)| *c == 503 && b == "bad");
+            if ok && bad {
+                Ok(Some(sample))
+            } else {
+                anyhow::bail!("last sample: {:?}", by_status(&sample))
+            }
+        })
+        .await
+        .unwrap();
+        println!("[{T}] GET /plain: {:?}", by_status(&plain));
+
+        let retried = front.sample(HTTP_PORT, host, "/retry/x", SAMPLE).await.unwrap();
+        println!("[{T}] GET /retry: {:?}", by_status(&retried));
+        assert!(
+            retried.iter().all(|(c, b)| *c == 200 && b.starts_with("NOW:")),
+            "every GET is retried to the good pod: {retried:?}"
+        );
+
+        let posts = front
+            .sample_method("POST", HTTP_PORT, host, "/retry/x", SAMPLE)
+            .await
+            .unwrap();
+        println!("[{T}] POST /retry: {:?}", by_status(&posts));
+        assert!(
+            posts.iter().any(|(c, _)| *c == 503),
+            "a POST is not retried: {posts:?}"
+        );
+        assert!(posts.iter().all(|(c, _)| *c == 200 || *c == 503), "{posts:?}");
+    })
+    .await;
+}
+
+/// Counts the responses of a sample by status.
+fn by_status(sample: &[(u16, String)]) -> BTreeMap<u16, usize> {
+    let mut out = BTreeMap::new();
+    for (code, _) in sample {
+        *out.entry(*code).or_default() += 1;
+    }
+    out
 }
 
 #[cfg(test)]

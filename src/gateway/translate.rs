@@ -6110,7 +6110,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_codes_drop_the_rule_and_backoff_rejects_the_route() {
+    fn retry_codes_become_status_retries_and_backoff_rejects_the_route() {
         let d = World::new()
             .gw(basic_gateway())
             .rt(route(
@@ -6119,7 +6119,7 @@ mod tests {
                 0,
                 json!({"rules": [
                     {"matches": [{"path": {"value": "/a"}}], "backendRefs": [backend("web", 80)],
-                     "retry": {"attempts": 2, "codes": [503]}},
+                     "retry": {"attempts": 2, "codes": [503, 500]}},
                     {"matches": [{"path": {"value": "/b"}}], "backendRefs": [backend("web", 80)]},
                 ]}),
             ))
@@ -6135,10 +6135,21 @@ mod tests {
             .run();
         let codes = rkey("ns", "codes");
         assert_eq!(route_cond(&d, &codes, "Accepted"), tf("True", "Accepted"));
-        assert_eq!(
-            route_cond(&d, &codes, "PartiallyInvalid"),
-            tf("True", "UnsupportedValue")
+        let conditions = &d.status.routes[&codes].parents[0].conditions;
+        assert!(
+            conditions.iter().all(|c| c.type_ != "PartiallyInvalid"),
+            "{conditions:?}"
         );
+        let by_path: BTreeMap<&str, &LocationEntry> = locations(&d, "http")
+            .into_iter()
+            .map(|l| (l.path.as_str(), l))
+            .collect();
+        let a = &by_path["~^/a(/|$)"].options;
+        assert_eq!(
+            (a.max_retries, a.retry_status_codes.as_slice()),
+            (Some(2), &[500, 503][..])
+        );
+        assert!(by_path["~^/b(/|$)"].options.retry_status_codes.is_empty());
         let backoff = rkey("ns", "backoff");
         assert_eq!(
             route_cond(&d, &backoff, "Accepted"),
@@ -6149,7 +6160,7 @@ mod tests {
         assert!(message.contains("retry.backoff"), "{message}");
         let owners: BTreeSet<&RouteKey> = d.locations.values().map(|l| &l.owner).collect();
         assert_eq!(owners, BTreeSet::from([&codes]));
-        assert_eq!(d.locations.len(), 1);
+        assert_eq!(d.locations.len(), 2);
     }
 
     #[test]
