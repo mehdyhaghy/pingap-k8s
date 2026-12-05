@@ -1634,6 +1634,33 @@ connection_timeout = "10s"
         ));
     }
 
+    /// Pingap 0.17.0 allows 100 concurrent streams per HTTP/2 upstream connection when
+    /// `max_h2_streams` is unset. The controller never writes it, so that default applies,
+    /// and keeps a value set by hand (e.g. `1` for a backend that needs one stream).
+    #[test]
+    fn h2c_upstreams_leave_max_h2_streams_alone() {
+        let out = minimal_upstream(
+            "k8s-grpc",
+            &s(&["10.0.0.1:9000"]),
+            NewUpstream::default(),
+            Some("H2"),
+        );
+        let value: toml::Table = toml::from_str(&out).unwrap();
+        let entry = value["upstreams"]["k8s-grpc"].as_table().unwrap();
+        assert_eq!(entry["alpn"].as_str(), Some("H2"));
+        assert!(!entry.contains_key("max_h2_streams"), "{out}");
+
+        let hand = "[upstreams.api]\naddrs = [\"10.0.0.9:80\"]\nmax_h2_streams = 1\n";
+        let replaced = replace_addrs(hand, "api", &s(&["10.0.0.1:9000"]))
+            .unwrap()
+            .unwrap();
+        let updated = add_missing_alpn(&replaced, "api", "H2").unwrap().unwrap();
+        let value: toml::Table = toml::from_str(&updated).unwrap();
+        let entry = value["upstreams"]["api"].as_table().unwrap();
+        assert_eq!(entry["alpn"].as_str(), Some("H2"));
+        assert_eq!(entry["max_h2_streams"].as_integer(), Some(1));
+    }
+
     #[test]
     fn minimal_upstream_with_tls() {
         let tls = UpstreamTls {
