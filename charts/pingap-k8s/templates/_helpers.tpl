@@ -300,7 +300,7 @@ its config is reloaded live), put on the pod template so a change restarts the p
 {{- define "pingap-k8s.restartChecksum" -}}
 {{- $restart := dict "events" (.Values.events.enabled | default false) "server" (.Values.config.server | default dict) -}}
 {{- if .Values.gateway.enabled -}}
-{{- $_ := set $restart "gateway" (dict "controllerName" .Values.gateway.controllerName "maxTxnOps" (.Values.gateway.maxTxnOps | default 64 | int) "generateServers" (include "pingap-k8s.generateServers" . | fromJson)) -}}
+{{- $_ := set $restart "gateway" (dict "controllerName" .Values.gateway.controllerName "maxTxnOps" (.Values.gateway.maxTxnOps | default 64 | int) "generateServers" (include "pingap-k8s.generateServers" . | fromJson) "l4Routes" (.Values.gateway.l4Routes | default false)) -}}
 {{- end -}}
 {{- $restart | toJson | sha256sum | trunc 16 -}}
 {{- end }}
@@ -427,6 +427,10 @@ health_check = {{ include "pingap-k8s.tomlString" . }}
 max_txn_ops = {{ .Values.gateway.maxTxnOps | default 64 | int }}
 {{- if .Values.gateway.sessionPersistence }}
 session_persistence = true
+{{- end }}
+{{- if .Values.gateway.l4Routes }}
+l4_routes = true
+streams = {{ include "pingap-k8s.tomlValue" (.Values.gateway.streams | default (list)) }}
 {{- end }}
 {{- $gen := include "pingap-k8s.generateServers" . | fromJson }}
 {{- if $gen.enabled }}

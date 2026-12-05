@@ -1,5 +1,6 @@
 //! Gateway provider: the cluster-wide watches of GatewayClasses, Gateways, ListenerSets,
-//! HTTPRoutes, GRPCRoutes, ReferenceGrants, BackendTLSPolicies and Namespaces.
+//! HTTPRoutes, GRPCRoutes, ReferenceGrants, BackendTLSPolicies and Namespaces, and with
+//! `l4_routes` TLSRoutes and TCPRoutes.
 //!
 //! Each kind has one watcher feeding a [`reflector::Store`](kube::runtime::reflector::Store).
 //! Every object is kept, whatever its class: the controller decides what it handles, so a
@@ -42,6 +43,8 @@ use super::api::grpcroutes::GrpcRoute;
 use super::api::httproutes::HttpRoute;
 use super::api::listenersets::ListenerSet;
 use super::api::referencegrants::ReferenceGrant;
+use super::api::tcproutes::TcpRoute;
+use super::api::tlsroutes::TlsRoute;
 use super::model::GatewaySource;
 use crate::watch::classify_error;
 
@@ -70,10 +73,12 @@ pub enum WatchedKind {
     ReferenceGrant,
     BackendTlsPolicy,
     Namespace,
+    TlsRoute,
+    TcpRoute,
 }
 
 impl WatchedKind {
-    pub const ALL: [WatchedKind; 8] = [
+    pub const ALL: [WatchedKind; 10] = [
         WatchedKind::GatewayClass,
         WatchedKind::Gateway,
         WatchedKind::ListenerSet,
@@ -82,6 +87,8 @@ impl WatchedKind {
         WatchedKind::ReferenceGrant,
         WatchedKind::BackendTlsPolicy,
         WatchedKind::Namespace,
+        WatchedKind::TlsRoute,
+        WatchedKind::TcpRoute,
     ];
 
     /// Plural for logs: "GatewayClasses".
@@ -95,6 +102,8 @@ impl WatchedKind {
             WatchedKind::ReferenceGrant => "ReferenceGrants",
             WatchedKind::BackendTlsPolicy => "BackendTLSPolicies",
             WatchedKind::Namespace => "Namespaces",
+            WatchedKind::TlsRoute => "TLSRoutes",
+            WatchedKind::TcpRoute => "TCPRoutes",
         }
     }
 
@@ -109,6 +118,8 @@ impl WatchedKind {
             WatchedKind::ReferenceGrant => Some("referencegrants.gateway.networking.k8s.io"),
             WatchedKind::BackendTlsPolicy => Some("backendtlspolicies.gateway.networking.k8s.io"),
             WatchedKind::Namespace => None,
+            WatchedKind::TlsRoute => Some("tlsroutes.gateway.networking.k8s.io"),
+            WatchedKind::TcpRoute => Some("tcproutes.gateway.networking.k8s.io"),
         }
     }
 }
@@ -128,6 +139,8 @@ pub fn rbac_hint(kind: WatchedKind) -> &'static str {
             "get/list/watch on backendtlspolicies.gateway.networking.k8s.io"
         }
         WatchedKind::Namespace => "list/watch on namespaces (core API group \"\")",
+        WatchedKind::TlsRoute => "get/list/watch on tlsroutes.gateway.networking.k8s.io",
+        WatchedKind::TcpRoute => "get/list/watch on tcproutes.gateway.networking.k8s.io",
     }
 }
 
@@ -479,13 +492,16 @@ struct Inner {
     grants: ResourceWatch<ReferenceGrant>,
     policies: ResourceWatch<BackendTlsPolicy>,
     namespaces: ResourceWatch<Namespace>,
+    /// With `l4_routes`.
+    tls_routes: Option<ResourceWatch<TlsRoute>>,
+    tcp_routes: Option<ResourceWatch<TcpRoute>>,
     /// With `[gateway.generate_servers]`.
     pingap_pods: Option<ResourceWatch<Pod>>,
 }
 
 impl Inner {
     /// (kind, synced, up, missing) of every watch.
-    fn flags(&self) -> [(WatchedKind, bool, bool, bool); 8] {
+    fn flags(&self) -> Vec<(WatchedKind, bool, bool, bool)> {
         fn f<K>(kind: WatchedKind, w: &ResourceWatch<K>) -> (WatchedKind, bool, bool, bool)
         where
             K: Resource + ResourceExt + Clone + DeserializeOwned + Debug + Send + Sync,
@@ -493,7 +509,7 @@ impl Inner {
         {
             (kind, w.is_synced(), w.is_up(), w.is_missing())
         }
-        [
+        let mut flags = vec![
             f(WatchedKind::GatewayClass, &self.classes),
             f(WatchedKind::Gateway, &self.gateways),
             f(WatchedKind::ListenerSet, &self.listener_sets),
@@ -502,7 +518,14 @@ impl Inner {
             f(WatchedKind::ReferenceGrant, &self.grants),
             f(WatchedKind::BackendTlsPolicy, &self.policies),
             f(WatchedKind::Namespace, &self.namespaces),
-        ]
+        ];
+        if let Some(w) = &self.tls_routes {
+            flags.push(f(WatchedKind::TlsRoute, w));
+        }
+        if let Some(w) = &self.tcp_routes {
+            flags.push(f(WatchedKind::TcpRoute, w));
+        }
+        flags
     }
 }
 
@@ -539,9 +562,9 @@ pub struct GatewayWatch {
 }
 
 impl GatewayWatch {
-    /// Starts the eight watches, and the Pingap pod watch with `pingap_pods`. Must be
-    /// called inside a Tokio runtime.
-    pub fn new(client: Client, pingap_pods: Option<PingapPods>) -> Self {
+    /// Starts the eight watches, the TLSRoute and TCPRoute watches with `l4_routes`, and
+    /// the Pingap pod watch with `pingap_pods`. Must be called inside a Tokio runtime.
+    pub fn new(client: Client, pingap_pods: Option<PingapPods>, l4_routes: bool) -> Self {
         let (changes, _) = broadcast::channel(CHANGE_CHANNEL_CAPACITY);
         let inner = Inner {
             classes: start_cluster(&client, WatchedKind::GatewayClass, strip_metadata, &changes),
@@ -567,6 +590,10 @@ impl GatewayWatch {
                 &changes,
             ),
             namespaces: start_cluster(&client, WatchedKind::Namespace, strip_namespace, &changes),
+            tls_routes: l4_routes
+                .then(|| start_cluster(&client, WatchedKind::TlsRoute, strip_metadata, &changes)),
+            tcp_routes: l4_routes
+                .then(|| start_cluster(&client, WatchedKind::TcpRoute, strip_metadata, &changes)),
             pingap_pods: pingap_pods.map(|p| {
                 info!(
                     namespace = %p.namespace,
@@ -590,8 +617,12 @@ impl GatewayWatch {
         };
         info!(
             "watching GatewayClasses, Gateways, ListenerSets, HTTPRoutes, GRPCRoutes, \
-             ReferenceGrants, \
-             BackendTLSPolicies and Namespaces"
+             ReferenceGrants, BackendTLSPolicies and Namespaces{}",
+            if l4_routes {
+                ", TLSRoutes and TCPRoutes"
+            } else {
+                ""
+            }
         );
         GatewayWatch {
             inner: Arc::new(inner),
@@ -654,6 +685,22 @@ impl GatewaySource for GatewayWatch {
 
     fn grpc_routes(&self) -> Vec<Arc<GrpcRoute>> {
         self.inner.grpc_routes.store().state()
+    }
+
+    fn tls_routes(&self) -> Vec<Arc<TlsRoute>> {
+        self.inner
+            .tls_routes
+            .as_ref()
+            .map(|w| w.store().state())
+            .unwrap_or_default()
+    }
+
+    fn tcp_routes(&self) -> Vec<Arc<TcpRoute>> {
+        self.inner
+            .tcp_routes
+            .as_ref()
+            .map(|w| w.store().state())
+            .unwrap_or_default()
     }
 
     fn listener_sets(&self) -> Vec<Arc<ListenerSet>> {
@@ -847,7 +894,7 @@ mod tests {
 
     #[tokio::test]
     async fn watch_against_unreachable_apiserver() {
-        let watch = GatewayWatch::new(unreachable_client(), None);
+        let watch = GatewayWatch::new(unreachable_client(), None, false);
         assert!(!GatewaySource::is_synced(&watch));
         assert!(!watch.wait_ready(Duration::from_millis(200)).await);
         assert!(watch.classes().is_empty());
@@ -862,5 +909,13 @@ mod tests {
         let states = watch.watch_states();
         assert_eq!(states.len(), 8);
         assert!(states.iter().all(|s| !s.synced && !s.up && !s.crd_missing));
+        assert!(watch.tls_routes().is_empty() && watch.tcp_routes().is_empty());
+
+        // With l4_routes, the TLSRoute and TCPRoute watches too.
+        let watch = GatewayWatch::new(unreachable_client(), None, true);
+        let kinds: Vec<WatchedKind> = watch.watch_states().iter().map(|s| s.kind).collect();
+        assert_eq!(kinds.len(), 10);
+        assert!(kinds.contains(&WatchedKind::TlsRoute) && kinds.contains(&WatchedKind::TcpRoute));
+        assert!(!GatewaySource::is_synced(&watch));
     }
 }

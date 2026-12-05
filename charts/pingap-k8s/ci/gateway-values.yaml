@@ -7,6 +7,9 @@ gateway:
   secretNames: ["web-tls", "shop-tls"]
   configMapNames: ["backend-ca"]
   servers: ["http", "https"]
+  # TLSRoutes and TCPRoutes on these Pingap streams.
+  l4Routes: true
+  streams: ["tls", "db"]
   externalName: true
   addresses: ["203.0.113.10", "2001:db8::10", "lb.example.com"]
   healthCheck: "http://k8s/healthz?connection_timeout=1s&check_frequency=5s"

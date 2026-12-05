@@ -16,6 +16,8 @@ use crate::gateway::api::grpcroutes::GrpcRoute;
 use crate::gateway::api::httproutes::{HttpRoute, HttpRouteStatus};
 use crate::gateway::api::listenersets::{ListenerSet, ListenerSetStatus};
 use crate::gateway::api::referencegrants::ReferenceGrant;
+use crate::gateway::api::tcproutes::TcpRoute;
+use crate::gateway::api::tlsroutes::TlsRoute;
 use crate::types::{ServiceKey, UpstreamOptions, UpstreamTls};
 
 /// Every entry the Gateway provider writes has a name starting with this; nothing else
@@ -31,22 +33,32 @@ pub fn is_owned(name: &str) -> bool {
     name.starts_with(OWNED_PREFIX)
 }
 
-/// The kind of a route. Every route is translated through the HTTPRoute model; a
-/// GRPCRoute is converted to it first ([`crate::gateway::grpc`]).
+/// The kind of a route. Every route is attached through the HTTPRoute model; a
+/// GRPCRoute is converted to it first ([`crate::gateway::grpc`]), a TLSRoute or a
+/// TCPRoute too ([`crate::gateway::l4`]), for its parentRefs, hostnames and backends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RouteKind {
     #[default]
     Http,
     Grpc,
+    Tls,
+    Tcp,
 }
 
 impl RouteKind {
-    /// The Kubernetes kind: "HTTPRoute" or "GRPCRoute".
+    /// The Kubernetes kind: "HTTPRoute", "GRPCRoute", "TLSRoute" or "TCPRoute".
     pub fn as_str(self) -> &'static str {
         match self {
             RouteKind::Http => "HTTPRoute",
             RouteKind::Grpc => "GRPCRoute",
+            RouteKind::Tls => "TLSRoute",
+            RouteKind::Tcp => "TCPRoute",
         }
+    }
+
+    /// A TLSRoute or a TCPRoute: served by Pingap streams, not locations.
+    pub fn is_l4(self) -> bool {
+        matches!(self, RouteKind::Tls | RouteKind::Tcp)
     }
 }
 
@@ -108,6 +120,48 @@ pub struct ServerInfo {
     pub live: bool,
 }
 
+/// A Pingap stream (`[streams.<name>]`, a layer 4 listener) TLS and TCP listeners can
+/// be mapped onto, read from etcd.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamInfo {
+    pub name: String,
+    /// Ports of its `addr` list.
+    pub ports: BTreeSet<u16>,
+    /// `global_certificates = true`: Pingap terminates TLS with the stored certificates
+    /// (TLS listeners in `Terminate` mode); otherwise it forwards the bytes as they are
+    /// (TLS `Passthrough` and TCP listeners).
+    pub terminate: bool,
+    /// As [`ServerInfo::live`].
+    pub live: bool,
+}
+
+/// A Pingap stream generated for the TLS or TCP listeners on one port of the shared
+/// group: `k8s-tls-<port>` or `k8s-tcp-<port>`. Its `sni_routes` and `upstream` are set
+/// like those of any other stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedStream {
+    pub port: u16,
+    /// `global_certificates`: a TLS listener in `Terminate` mode.
+    pub terminate: bool,
+    /// Named `k8s-tcp-<port>` (the oldest listener on the port is a TCP one).
+    pub tcp: bool,
+    /// Host part of the `addr`.
+    pub listen: String,
+}
+
+/// What the provider wants in a stored or generated stream: its own `sni_routes`
+/// entries and its `upstream`. Hand-made entries of `sni_routes` (whose upstream is not
+/// `k8s-`) are kept, and win over a generated entry for the same name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamTargets {
+    /// SNI (exact or `*.` wildcard) -> upstream: TLSRoute hostnames.
+    pub sni_routes: BTreeMap<String, String>,
+    /// The upstream of the TCPRoute attached to a TCP listener on the stream.
+    pub upstream: Option<String>,
+    /// A TCP listener is programmed on the stream: `upstream` is the provider's.
+    pub tcp: bool,
+}
+
 /// How listener ports without a Pingap server get one (`[gateway.generate_servers]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerGeneration {
@@ -154,6 +208,11 @@ pub struct TranslateOptions {
     /// Generate Pingap servers for listener ports of the shared group without one;
     /// `None`: never (stored generated servers are deleted).
     pub generate_servers: Option<ServerGeneration>,
+    /// TLS and TCP listeners, TLSRoutes and TCPRoutes on Pingap streams. Off: TLS and
+    /// TCP listeners are `UnsupportedProtocol`, no stream is generated or edited.
+    pub l4_routes: bool,
+    /// The streams of the shared group; empty: every stored stream in no group.
+    pub streams: Vec<String>,
 }
 
 /// A consistent snapshot to translate. Lists are in no particular order; the
@@ -163,6 +222,9 @@ pub struct TranslateInput<'a> {
     pub gateways: &'a [Arc<Gateway>],
     pub routes: &'a [Arc<HttpRoute>],
     pub grpc_routes: &'a [Arc<GrpcRoute>],
+    /// Empty unless `l4_routes` is on.
+    pub tls_routes: &'a [Arc<TlsRoute>],
+    pub tcp_routes: &'a [Arc<TcpRoute>],
     pub listener_sets: &'a [Arc<ListenerSet>],
     pub grants: &'a [Arc<ReferenceGrant>],
     /// Every namespace (for `allowedRoutes.namespaces.selector`).
@@ -179,6 +241,8 @@ pub struct TranslateInput<'a> {
     pub config_maps: &'a BTreeMap<ConfigMapKey, Arc<ConfigMap>>,
     /// The Pingap servers stored in etcd.
     pub servers: &'a [ServerInfo],
+    /// The Pingap streams stored in etcd.
+    pub streams: &'a [StreamInfo],
     /// Plugin names stored in Pingap plus its built-ins.
     pub plugins: &'a BTreeSet<String>,
     pub options: &'a TranslateOptions,
@@ -300,6 +364,9 @@ pub struct DesiredStatus {
     /// GRPCRoutes, the same way. A GRPCRoute status has the shape of an HTTPRoute status;
     /// the status writer converts it.
     pub grpc_routes: BTreeMap<RouteKey, HttpRouteStatus>,
+    /// TLSRoutes and TCPRoutes, the same way.
+    pub tls_routes: BTreeMap<RouteKey, HttpRouteStatus>,
+    pub tcp_routes: BTreeMap<RouteKey, HttpRouteStatus>,
     /// BackendTLSPolicies that apply to backends of our routes, or that hold entries of
     /// ours: only the `ancestors` entries with our `controllerName` are set (none: ours
     /// are removed); entries of other controllers are left as they are.
@@ -322,6 +389,13 @@ pub struct Desired {
     /// Pingap servers the provider generates, stored or to be written; every other
     /// stored `k8s-` server is deleted.
     pub servers: BTreeMap<String, GeneratedServer>,
+    /// Stream name -> what the provider wants in it, for every stream a TLS or TCP
+    /// listener is programmed on. Every other stored stream loses the provider's
+    /// entries.
+    pub stream_targets: BTreeMap<String, StreamTargets>,
+    /// Pingap streams the provider generates; every other stored `k8s-` stream is
+    /// deleted.
+    pub streams: BTreeMap<String, GeneratedStream>,
     pub status: DesiredStatus,
     pub referenced: Referenced,
 }
@@ -338,6 +412,7 @@ pub struct StoredEntry {
 pub struct Stored {
     pub revision: i64,
     pub servers: BTreeMap<String, StoredEntry>,
+    pub streams: BTreeMap<String, StoredEntry>,
     pub locations: BTreeMap<String, StoredEntry>,
     pub upstreams: BTreeMap<String, StoredEntry>,
     pub certificates: BTreeMap<String, StoredEntry>,
@@ -417,6 +492,13 @@ pub trait GatewaySource: Send + Sync + 'static {
     fn gateways(&self) -> Vec<Arc<Gateway>>;
     fn routes(&self) -> Vec<Arc<HttpRoute>>;
     fn grpc_routes(&self) -> Vec<Arc<GrpcRoute>>;
+    /// TLSRoutes and TCPRoutes, watched with `l4_routes` (empty otherwise).
+    fn tls_routes(&self) -> Vec<Arc<TlsRoute>> {
+        Vec::new()
+    }
+    fn tcp_routes(&self) -> Vec<Arc<TcpRoute>> {
+        Vec::new()
+    }
     fn listener_sets(&self) -> Vec<Arc<ListenerSet>>;
     fn grants(&self) -> Vec<Arc<ReferenceGrant>>;
     fn backend_tls_policies(&self) -> Vec<Arc<BackendTlsPolicy>>;
@@ -478,6 +560,18 @@ pub trait StatusPublisher: Send + Sync + 'static {
         route: &GrpcRoute,
         status: &HttpRouteStatus,
     ) -> impl Future<Output = anyhow::Result<bool>> + Send;
+    /// The same for a TLSRoute.
+    fn publish_tls_route(
+        &self,
+        route: &TlsRoute,
+        status: &HttpRouteStatus,
+    ) -> impl Future<Output = anyhow::Result<bool>> + Send;
+    /// The same for a TCPRoute.
+    fn publish_tcp_route(
+        &self,
+        route: &TcpRoute,
+        status: &HttpRouteStatus,
+    ) -> impl Future<Output = anyhow::Result<bool>> + Send;
     /// `status.ancestors` entries of other controllers are kept.
     fn publish_backend_tls_policy(
         &self,
@@ -499,6 +593,12 @@ impl<T: GatewaySource> GatewaySource for Arc<T> {
     }
     fn grpc_routes(&self) -> Vec<Arc<GrpcRoute>> {
         (**self).grpc_routes()
+    }
+    fn tls_routes(&self) -> Vec<Arc<TlsRoute>> {
+        (**self).tls_routes()
+    }
+    fn tcp_routes(&self) -> Vec<Arc<TcpRoute>> {
+        (**self).tcp_routes()
     }
     fn listener_sets(&self) -> Vec<Arc<ListenerSet>> {
         (**self).listener_sets()

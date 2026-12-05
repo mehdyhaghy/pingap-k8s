@@ -574,6 +574,7 @@ async fn run(
                     namespace: g.pingap_namespace.clone(),
                     selector: g.pingap_selector.clone(),
                 }),
+            l4_routes: config.gateway.as_ref().is_some_and(|g| g.l4_routes),
         };
         match start_gateway(start).await {
             Some(task) => {
@@ -633,6 +634,8 @@ struct GatewayStart {
     max_txn_ops: usize,
     /// The Pingap pods to watch, with generated servers.
     pingap_pods: Option<PingapPods>,
+    /// Watch TLSRoutes and TCPRoutes.
+    l4_routes: bool,
 }
 
 /// Builds the Kubernetes and etcd parts of the Gateway API provider and spawns its
@@ -641,6 +644,7 @@ async fn start_gateway(start: GatewayStart) -> Option<JoinHandle<()>> {
     let gateways = Arc::new(GatewayWatch::new(
         start.client.clone(),
         start.pingap_pods.clone(),
+        start.l4_routes,
     ));
     let secrets = Arc::new(SecretRegistry::new(start.client.clone()));
     let status = Arc::new(KubeStatus::new(
@@ -1078,9 +1082,13 @@ impl Controller {
         if let (Some(tx), Some(settings)) = (
             &self.gateway_settings,
             ControllerSettings::from_config(&new).map(|mut settings| {
-                // Read at startup only (the Pingap pod watch): keep the running value.
-                settings.translate.generate_servers = ControllerSettings::from_config(&self.boot)
-                    .and_then(|boot| boot.translate.generate_servers);
+                // Read at startup only (the Pingap pod and route watches): keep the
+                // running values.
+                let boot = ControllerSettings::from_config(&self.boot);
+                settings.translate.generate_servers = boot
+                    .as_ref()
+                    .and_then(|boot| boot.translate.generate_servers.clone());
+                settings.translate.l4_routes = boot.is_some_and(|boot| boot.translate.l4_routes);
                 settings
             }),
         ) {
@@ -1262,6 +1270,12 @@ fn restart_required(boot: &Config, new: &Config) -> Vec<&'static str> {
         && a.generate_servers != b.generate_servers
     {
         fields.push("[gateway.generate_servers]");
+    }
+    // So are the TLSRoute and TCPRoute watches.
+    if let (Some(a), Some(b)) = (&boot.gateway, &new.gateway)
+        && a.l4_routes != b.l4_routes
+    {
+        fields.push("[gateway] l4_routes");
     }
     fields
 }
@@ -1577,6 +1591,11 @@ services = ["api.prod:http"]
             restart_required(&on, &cfg(&format!("{GATEWAY}max_txn_ops = 32\n"))),
             vec!["[gateway] max_txn_ops"]
         );
+        assert_eq!(
+            restart_required(&on, &cfg(&format!("{GATEWAY}l4_routes = true\n"))),
+            vec!["[gateway] l4_routes"]
+        );
+        assert!(restart_required(&on, &cfg(&format!("{GATEWAY}streams = [\"tls\"]\n"))).is_empty());
     }
 
     fn generated_upstream(service: &str) -> UpstreamConfig {

@@ -1,6 +1,6 @@
 //! Gateway provider: the `status` subresources of GatewayClasses, Gateways, ListenerSets,
-//! HTTPRoutes, GRPCRoutes (whose status has the shape of an HTTPRoute status and is
-//! merged as one) and BackendTLSPolicies.
+//! HTTPRoutes, GRPCRoutes, TLSRoutes and TCPRoutes (whose status has the shape of an
+//! HTTPRoute status and is merged as one) and BackendTLSPolicies.
 //!
 //! The desired statuses come from the translation with a placeholder
 //! `lastTransitionTime`. Before comparing, every desired condition takes the stored time
@@ -45,7 +45,10 @@ use super::api::gateways::{
 use super::api::grpcroutes::GrpcRoute;
 use super::api::httproutes::{HttpRoute, HttpRouteStatus, HttpRouteStatusParents};
 use super::api::listenersets::{ListenerSet, ListenerSetStatus, ListenerSetStatusListeners};
+use super::api::tcproutes::TcpRoute;
+use super::api::tlsroutes::TlsRoute;
 use super::grpc;
+use super::l4;
 use super::model::GATEWAY_GROUP;
 
 /// Field manager of the status patches.
@@ -773,6 +776,60 @@ impl super::model::StatusPublisher for KubeStatus {
         .await
     }
 
+    async fn publish_tls_route(
+        &self,
+        route: &TlsRoute,
+        status: &HttpRouteStatus,
+    ) -> anyhow::Result<bool> {
+        let namespace = route
+            .metadata
+            .namespace
+            .as_deref()
+            .context("TLSRoute without a namespace")?;
+        let what = format!("TLSRoute {namespace}/{}", route.name_any());
+        let rbac = format!("patch on tlsroutes/status in namespace {namespace}");
+        let now = now();
+        let controller = self.controller_name.as_str();
+        write_status(
+            Api::namespaced(self.client.clone(), namespace),
+            route,
+            &what,
+            &rbac,
+            |obj: &TlsRoute| {
+                let stored = obj.status.as_ref().map(l4::tls_http_status);
+                l4_route_patch(stored.as_ref(), status, controller, &now)
+            },
+        )
+        .await
+    }
+
+    async fn publish_tcp_route(
+        &self,
+        route: &TcpRoute,
+        status: &HttpRouteStatus,
+    ) -> anyhow::Result<bool> {
+        let namespace = route
+            .metadata
+            .namespace
+            .as_deref()
+            .context("TCPRoute without a namespace")?;
+        let what = format!("TCPRoute {namespace}/{}", route.name_any());
+        let rbac = format!("patch on tcproutes/status in namespace {namespace}");
+        let now = now();
+        let controller = self.controller_name.as_str();
+        write_status(
+            Api::namespaced(self.client.clone(), namespace),
+            route,
+            &what,
+            &rbac,
+            |obj: &TcpRoute| {
+                let stored = obj.status.as_ref().map(l4::tcp_http_status);
+                l4_route_patch(stored.as_ref(), status, controller, &now)
+            },
+        )
+        .await
+    }
+
     async fn publish_backend_tls_policy(
         &self,
         policy: &BackendTlsPolicy,
@@ -813,6 +870,18 @@ fn grpc_route_patch(
     let stored = route.status.as_ref().map(grpc::http_status);
     let merged = splice_route_parents(stored.as_ref(), status, controller, now);
     (!route_status_equal(stored.as_ref(), Some(&merged))).then(|| route_patch_body(&merged))
+}
+
+/// The `status` patch body of a TLSRoute or TCPRoute from its stored status in the
+/// HTTPRoute shape, or `None` when it is already right.
+fn l4_route_patch(
+    stored: Option<&HttpRouteStatus>,
+    status: &HttpRouteStatus,
+    controller: &str,
+    now: &Time,
+) -> Option<Value> {
+    let merged = splice_route_parents(stored, status, controller, now);
+    (!route_status_equal(stored, Some(&merged))).then(|| route_patch_body(&merged))
 }
 
 #[cfg(test)]
@@ -1225,6 +1294,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("grpcroutes/status"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn l4_routes_publish_names_their_permission_and_skip_unchanged() {
+        let config = kube::Config::new("http://127.0.0.1:1".parse().unwrap());
+        let publisher = KubeStatus::new(Client::try_from(config).unwrap(), OURS.into());
+        let status = HttpRouteStatus {
+            parents: vec![parent(OURS, "gw", vec![cond("Accepted", "True", 0)])],
+        };
+        let mut tls = TlsRoute::new("t", Default::default());
+        tls.metadata.namespace = Some("prod".into());
+        let err = publisher
+            .publish_tls_route(&tls, &status)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("tlsroutes/status"), "{err:#}");
+        let mut tcp = TcpRoute::new("t", Default::default());
+        tcp.metadata.namespace = Some("prod".into());
+        let err = publisher
+            .publish_tcp_route(&tcp, &status)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("tcproutes/status"), "{err:#}");
+
+        // A stored status that already holds ours: no API call.
+        let stored = HttpRouteStatus {
+            parents: vec![parent(OURS, "gw", vec![cond("Accepted", "True", 100)])],
+        };
+        tls.status = Some(l4::tls_status(&stored));
+        assert!(!publisher.publish_tls_route(&tls, &status).await.unwrap());
+        tcp.status = Some(l4::tcp_status(&stored));
+        assert!(!publisher.publish_tcp_route(&tcp, &status).await.unwrap());
     }
 
     #[test]

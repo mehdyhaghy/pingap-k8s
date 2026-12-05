@@ -112,9 +112,19 @@ gateway:
   # Pingap sticky upstreams (README, "Session persistence"). Off, a rule with
   # sessionPersistence is dropped.
   sessionPersistence: false
+  # TLS and TCP listeners, TLSRoutes and TCPRoutes on Pingap streams
+  # ([streams.*], Pingap 0.17.0 or later; README, "TLSRoute and TCPRoute"). Adds
+  # get/list/watch on tlsroutes and tcproutes and patch on their status to the
+  # gateway ClusterRole. Changing this restarts the controller pods.
+  l4Routes: false
+  # Pingap streams (already in etcd) TLS and TCP listeners may be mapped onto, by
+  # port and TLS termination (global_certificates). Empty: every stored stream.
+  # Streams the controller generates (generateServers) are always mapped onto.
+  streams: []
   # Generate a Pingap server ("k8s-http-<port>", "k8s-https-<port>") for each
-  # listener port of the shared servers that no Pingap server listens on
-  # (README, "Generated servers"). Pingap binds a new server only when it
+  # listener port of the shared servers that no Pingap server listens on, and
+  # with l4Routes a stream ("k8s-tls-<port>", "k8s-tcp-<port>") for TLS and TCP
+  # listeners (README, "Generated servers"). Pingap binds a new server only when it
   # starts: the listener reports Programmed=False (Pending) until every Ready
   # Pingap pod has restarted after the server was written. Changing this
   # restarts the controller pods.
@@ -130,9 +140,9 @@ gateway:
     # otherwise), e.g. "app.kubernetes.io/name=pingap".
     pingapNamespace: ""
     pingapSelector: ""
-    # With pingap.deploy: listener ports of generated servers to open on the
-    # proxy Service and its NetworkPolicy (Service port = server port), e.g.
-    # [8443].
+    # With pingap.deploy: listener ports of generated servers and streams to
+    # open on the proxy Service and its NetworkPolicy (Service port = server
+    # port), e.g. [8443].
     ports: []
 
 etcd:

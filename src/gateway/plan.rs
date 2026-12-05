@@ -16,7 +16,12 @@
 //! 3. set the owned part of every stored server's `locations`: each server lists its live
 //!    generated locations, highest weight first; other servers lose every owned name.
 //!    Generated servers (`k8s-`) are written whole when new or when their settings
-//!    changed, with their locations, and deleted when no longer wanted;
+//!    changed, with their locations, and deleted when no longer wanted. Streams the
+//!    same way: the provider's `sni_routes` entries and `upstream` of every stored
+//!    stream are set ([`render::replace_owned_stream_targets`]), generated streams are
+//!    written whole or deleted. A target whose upstream is not stored yet is deferred
+//!    (a stored target for the same name is kept). A stream left without a target
+//!    forwards to [`REJECT_UPSTREAM`], written in step 1 when a stream needs it;
 //! 4. delete stale owned locations;
 //! 5. delete stale owned plugins that no remaining location names;
 //! 6. delete stale owned upstreams that no remaining location or plugin names.
@@ -31,8 +36,10 @@ use tracing::warn;
 
 use crate::etcd::{SERVICE_UPDATE_FREQUENCY, check_name, entry_key};
 use crate::gateway::model::{
-    Deferred, Desired, Expect, Op, Plan, SecretKey, Step, Stored, StoredEntry, is_owned,
+    Deferred, Desired, Expect, Op, Plan, SecretKey, Step, Stored, StoredEntry, StreamTargets,
+    is_owned,
 };
+use crate::gateway::names::REJECT_UPSTREAM;
 use crate::gateway::render;
 
 /// Plugins Pingap provides without a stored entry.
@@ -227,6 +234,33 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
             step.push(delete(entry));
         }
     }
+    // Streams are written in step 3; what they name decides whether the reject
+    // upstream is written here.
+    let streams = plan_streams(
+        &keys,
+        desired,
+        stored,
+        &written_upstreams,
+        written,
+        &mut out.deferred,
+    );
+    if streams.refs.contains(REJECT_UPSTREAM) {
+        let rendered = render::render_reject_upstream();
+        let same = stored
+            .upstreams
+            .get(REJECT_UPSTREAM)
+            .is_some_and(|e| render::same_entry(&e.value, &rendered));
+        if !same {
+            step.push(put(
+                &keys,
+                &stored.upstreams,
+                "upstreams",
+                REJECT_UPSTREAM,
+                rendered,
+            ));
+            written_upstreams.insert(REJECT_UPSTREAM);
+        }
+    }
     step.finish("upstreams, certificates and plugins", &mut out.steps);
 
     // 2. Locations.
@@ -381,6 +415,14 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
             listed.extend(wanted);
         }
     }
+    for op in streams.ops {
+        step.push(op);
+    }
+    for upstream in &streams.required {
+        if !written_upstreams.contains(upstream.as_str()) {
+            step.require(keys.of(&stored.upstreams, "upstreams", upstream));
+        }
+    }
     step.finish("servers", &mut out.steps);
     out.programmed = listed.clone().unwrap_or_default();
 
@@ -443,7 +485,12 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
     }
     step.finish("stale plugins", &mut out.steps);
 
-    // 6. Stale owned upstreams, unless a remaining location or a plugin names them.
+    // 6. Stale owned upstreams, unless a remaining location, a plugin or a stream names
+    // them.
+    referenced_upstreams.extend(streams.refs.iter().cloned());
+    if !streams.readable {
+        readable = false;
+    }
     for (name, entry) in &stored.plugins {
         match render::plugin_upstream(&entry.value, name) {
             Ok(Some(upstream)) => {
@@ -466,9 +513,153 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
             }
         }
     } else {
-        warn!("a stored location or plugin can not be parsed; not deleting any upstream or plugin");
+        warn!(
+            "a stored location, plugin or stream can not be parsed; not deleting any upstream \
+             or plugin"
+        );
     }
     step.finish("stale upstreams", &mut out.steps);
+    out
+}
+
+/// The stream writes of step 3 and what the streams name once they are applied.
+struct StreamPlan {
+    /// Puts and deletes of streams.
+    ops: Vec<Op>,
+    /// Upstreams the written streams name that they did not name before: they must exist.
+    required: BTreeSet<String>,
+    /// Every upstream a remaining stream names.
+    refs: BTreeSet<String>,
+    /// Every stored stream could be read; otherwise no upstream is deleted.
+    readable: bool,
+}
+
+/// See step 3 in the module documentation. `written_upstreams` are those step 1 writes;
+/// [`REJECT_UPSTREAM`] counts as existing (step 1 writes it when a stream names it).
+fn plan_streams(
+    keys: &Keys<'_>,
+    desired: &Desired,
+    stored: &Stored,
+    written_upstreams: &BTreeSet<&str>,
+    written: Timestamp,
+    deferred: &mut BTreeMap<String, Deferred>,
+) -> StreamPlan {
+    let mut out = StreamPlan {
+        ops: Vec::new(),
+        required: BTreeSet::new(),
+        refs: BTreeSet::new(),
+        readable: true,
+    };
+    let exists = |u: &str| {
+        u == REJECT_UPSTREAM || stored.upstreams.contains_key(u) || written_upstreams.contains(u)
+    };
+    // The wanted targets whose upstream exists; a deferred one keeps the stored target
+    // of the same name, when it is the provider's.
+    let mut ready = |name: &str,
+                     want: &StreamTargets,
+                     upstream: Option<&str>,
+                     sni_routes: &BTreeMap<String, String>|
+     -> StreamTargets {
+        let mut targets = StreamTargets {
+            tcp: want.tcp,
+            ..StreamTargets::default()
+        };
+        for (host, up) in &want.sni_routes {
+            if exists(up) {
+                targets.sni_routes.insert(host.clone(), up.clone());
+                continue;
+            }
+            deferred.insert(
+                format!("{name}/{host}"),
+                Deferred::MissingUpstream(up.clone()),
+            );
+            if let Some(current) = sni_routes.get(host).filter(|u| is_owned(u)) {
+                targets.sni_routes.insert(host.clone(), current.clone());
+            }
+        }
+        if let Some(up) = &want.upstream {
+            if exists(up) {
+                targets.upstream = Some(up.clone());
+            } else {
+                deferred.insert(name.to_string(), Deferred::MissingUpstream(up.clone()));
+                targets.upstream = upstream
+                    .filter(|u| is_owned(u) && *u != REJECT_UPSTREAM)
+                    .map(str::to_string);
+            }
+        }
+        targets
+    };
+    let no_targets = StreamTargets::default();
+
+    for (name, generated) in &desired.streams {
+        if !is_owned(name) || check_name(name).is_err() {
+            warn!(stream = name, "skipping a stream with an invalid name");
+            continue;
+        }
+        let entry = stored.streams.get(name);
+        if entry.is_some_and(|e| render::same_stream_settings(&e.value, name, generated)) {
+            continue;
+        }
+        let want = desired.stream_targets.get(name).unwrap_or(&no_targets);
+        let (upstream, sni_routes) = entry
+            .and_then(|e| render::stream_targets(&e.value, name).ok())
+            .unwrap_or_default();
+        let targets = ready(name, want, upstream.as_deref(), &sni_routes);
+        let rendered = render::render_stream(name, generated, &targets, written);
+        let refs = render::stream_upstreams(&rendered, name).unwrap_or_default();
+        out.required.extend(refs.iter().cloned());
+        out.refs.extend(refs);
+        out.ops
+            .push(put(keys, &stored.streams, "streams", name, rendered));
+    }
+    for (name, entry) in &stored.streams {
+        if is_owned(name) {
+            match desired.streams.get(name) {
+                None => {
+                    out.ops.push(delete(entry));
+                    continue;
+                }
+                Some(generated) if !render::same_stream_settings(&entry.value, name, generated) => {
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        let (upstream, sni_routes) = match render::stream_targets(&entry.value, name) {
+            Ok(current) => current,
+            Err(e) => {
+                warn!(stream = name, error = %e, "can not read the targets of a stream");
+                out.readable = false;
+                continue;
+            }
+        };
+        let current: BTreeSet<String> = upstream
+            .iter()
+            .cloned()
+            .chain(sni_routes.values().cloned())
+            .collect();
+        let want = desired.stream_targets.get(name).unwrap_or(&no_targets);
+        let targets = ready(name, want, upstream.as_deref(), &sni_routes);
+        match render::replace_owned_stream_targets(&entry.value, name, &targets) {
+            Ok(Some(updated)) => {
+                let refs = render::stream_upstreams(&updated, name).unwrap_or_default();
+                out.required
+                    .extend(refs.iter().filter(|u| !current.contains(*u)).cloned());
+                out.refs.extend(refs);
+                out.ops.push(Op::Put {
+                    key: entry.key.clone(),
+                    value: updated,
+                    expect: Expect::ModRevision(entry.mod_revision),
+                });
+            }
+            Ok(None) => out.refs.extend(current),
+            Err(e) => {
+                warn!(stream = name, error = %e, "can not update the targets of a stream");
+                out.readable = false;
+                out.refs.extend(current);
+            }
+        }
+    }
     out
 }
 
@@ -595,6 +786,7 @@ mod tests {
                 };
                 let map = match category {
                     "servers" => &mut stored.servers,
+                    "streams" => &mut stored.streams,
                     "locations" => &mut stored.locations,
                     "upstreams" => &mut stored.upstreams,
                     "certificates" => &mut stored.certificates,
@@ -655,6 +847,20 @@ mod tests {
                     assert!(
                         stored.upstreams.contains_key(&upstream),
                         "after {after}: location {name} names missing upstream {upstream}"
+                    );
+                }
+            }
+            // Pingap: a stream needs `upstream` or `sni_routes`, all of them stored.
+            for (name, entry) in &stored.streams {
+                let targets = render::stream_upstreams(&entry.value, name).unwrap();
+                assert!(
+                    !targets.is_empty(),
+                    "after {after}: stream {name} has no target"
+                );
+                for upstream in targets {
+                    assert!(
+                        stored.upstreams.contains_key(&upstream),
+                        "after {after}: stream {name} names missing upstream {upstream}"
                     );
                 }
             }
@@ -1123,6 +1329,212 @@ mod tests {
                 .first()
                 .map(String::as_str),
             Some("a")
+        );
+    }
+
+    // ---- streams ----
+
+    fn sni(entries: &[(&str, &str)]) -> StreamTargets {
+        StreamTargets {
+            sni_routes: entries
+                .iter()
+                .map(|(h, u)| (h.to_string(), u.to_string()))
+                .collect(),
+            ..StreamTargets::default()
+        }
+    }
+
+    fn stream_of(fake: &Fake, name: &str) -> (Option<String>, BTreeMap<String, String>) {
+        render::stream_targets(fake.get("streams", name).unwrap(), name).unwrap()
+    }
+
+    #[test]
+    fn hand_made_stream_gets_and_loses_owned_sni_routes() {
+        let mut fake = Fake::new();
+        fake.upstream("manual");
+        fake.upstream("k8s-shop-web-443-aaaa");
+        fake.put(
+            "streams",
+            "tls",
+            "[streams.tls]\naddr = \"0.0.0.0:8443\"\n# keep me\nupstream = \"manual\"\n\
+             [streams.tls.sni_routes]\n\"hand.example.com\" = \"manual\"\n",
+        );
+        let mut case = Case::new();
+        case.desired.stream_targets.insert(
+            "tls".into(),
+            sni(&[
+                ("a.example.com", "k8s-shop-web-443-aaaa"),
+                // A hand-made entry has the name: it stays.
+                ("hand.example.com", "k8s-shop-web-443-aaaa"),
+            ]),
+        );
+        let plan = case.converge(&mut fake);
+        assert_eq!(whats(&plan), vec!["servers"]);
+        let stored = fake.get("streams", "tls").unwrap().clone();
+        assert!(stored.contains("# keep me"), "{stored}");
+        let (upstream, routes) = stream_of(&fake, "tls");
+        assert_eq!(upstream.as_deref(), Some("manual"));
+        assert_eq!(routes["a.example.com"], "k8s-shop-web-443-aaaa");
+        assert_eq!(routes["hand.example.com"], "manual");
+
+        // Route gone: the owned entry goes, the hand-made ones stay; the now unused
+        // owned upstream is deleted after the stream no longer names it.
+        let case = Case::new();
+        let plan = case.converge(&mut fake);
+        assert_eq!(whats(&plan), vec!["servers", "stale upstreams"]);
+        let (upstream, routes) = stream_of(&fake, "tls");
+        assert_eq!(upstream.as_deref(), Some("manual"));
+        assert_eq!(routes.keys().collect::<Vec<_>>(), vec!["hand.example.com"]);
+        assert!(!fake.has("upstreams", "k8s-shop-web-443-aaaa"));
+    }
+
+    #[test]
+    fn stream_target_waits_for_its_upstream() {
+        let mut fake = Fake::new();
+        fake.put(
+            "streams",
+            "db",
+            "[streams.db]\naddr = \"0.0.0.0:5432\"\nupstream = \"k8s-shop-pg-5432-old\"\n",
+        );
+        fake.upstream("k8s-shop-pg-5432-old");
+        let mut case = Case::new();
+        case.desired.stream_targets.insert(
+            "db".into(),
+            StreamTargets {
+                upstream: Some("k8s-shop-pg-5432-new".into()),
+                tcp: true,
+                ..StreamTargets::default()
+            },
+        );
+        // Not stored yet: the stream keeps its old upstream, which is kept too.
+        let plan = case.plan(&fake);
+        assert_eq!(
+            plan.deferred.get("db"),
+            Some(&Deferred::MissingUpstream("k8s-shop-pg-5432-new".into()))
+        );
+        fake.apply(&plan);
+        assert_eq!(
+            stream_of(&fake, "db").0.as_deref(),
+            Some("k8s-shop-pg-5432-old")
+        );
+        assert!(fake.has("upstreams", "k8s-shop-pg-5432-old"));
+
+        // Once the endpoint writer stored it, the stream switches.
+        fake.upstream("k8s-shop-pg-5432-new");
+        let plan = case.converge(&mut fake);
+        assert!(plan.deferred.is_empty());
+        assert_eq!(
+            stream_of(&fake, "db").0.as_deref(),
+            Some("k8s-shop-pg-5432-new")
+        );
+        assert!(!fake.has("upstreams", "k8s-shop-pg-5432-old"));
+    }
+
+    #[test]
+    fn generated_stream_without_route_forwards_to_the_reject_upstream() {
+        let mut fake = Fake::new();
+        let mut case = Case::new();
+        let generated = crate::gateway::model::GeneratedStream {
+            port: 6432,
+            terminate: false,
+            tcp: true,
+            listen: "[::]".into(),
+        };
+        case.desired
+            .streams
+            .insert("k8s-tcp-6432".into(), generated.clone());
+        case.desired.stream_targets.insert(
+            "k8s-tcp-6432".into(),
+            StreamTargets {
+                tcp: true,
+                ..StreamTargets::default()
+            },
+        );
+        let plan = case.converge(&mut fake);
+        assert_eq!(
+            whats(&plan),
+            vec!["upstreams, certificates and plugins", "servers"]
+        );
+        assert!(fake.has("upstreams", REJECT_UPSTREAM));
+        let stored = fake.get("streams", "k8s-tcp-6432").unwrap().clone();
+        assert!(stored.contains("addr = \"[::]:6432\""), "{stored}");
+        assert!(render::stream_written_at(&stored, "k8s-tcp-6432").is_some());
+        assert_eq!(
+            stream_of(&fake, "k8s-tcp-6432").0.as_deref(),
+            Some(REJECT_UPSTREAM)
+        );
+
+        // A TCPRoute: the stream forwards to it, the reject upstream goes.
+        fake.upstream("k8s-shop-pg-5432-aaaa");
+        case.desired
+            .stream_targets
+            .get_mut("k8s-tcp-6432")
+            .unwrap()
+            .upstream = Some("k8s-shop-pg-5432-aaaa".into());
+        case.converge(&mut fake);
+        assert_eq!(
+            stream_of(&fake, "k8s-tcp-6432").0.as_deref(),
+            Some("k8s-shop-pg-5432-aaaa")
+        );
+        assert!(!fake.has("upstreams", REJECT_UPSTREAM));
+
+        // No longer wanted: deleted, then its upstream.
+        let case = Case::new();
+        case.converge(&mut fake);
+        assert!(!fake.has("streams", "k8s-tcp-6432"));
+        assert!(!fake.has("upstreams", "k8s-shop-pg-5432-aaaa"));
+    }
+
+    #[test]
+    fn hand_made_tcp_stream_upstream_is_replaced_and_rejected_without_route() {
+        let mut fake = Fake::new();
+        fake.upstream("manual");
+        fake.upstream("k8s-shop-pg-5432-aaaa");
+        fake.put(
+            "streams",
+            "db",
+            "[streams.db]\naddr = \"0.0.0.0:5432\"\nupstream = \"manual\"\n",
+        );
+        let mut case = Case::new();
+        case.desired.stream_targets.insert(
+            "db".into(),
+            StreamTargets {
+                upstream: Some("k8s-shop-pg-5432-aaaa".into()),
+                tcp: true,
+                ..StreamTargets::default()
+            },
+        );
+        case.converge(&mut fake);
+        assert_eq!(
+            stream_of(&fake, "db").0.as_deref(),
+            Some("k8s-shop-pg-5432-aaaa")
+        );
+        // The TCPRoute is gone: an owned upstream is not kept.
+        case.desired.stream_targets.insert(
+            "db".into(),
+            StreamTargets {
+                tcp: true,
+                ..StreamTargets::default()
+            },
+        );
+        case.converge(&mut fake);
+        assert_eq!(stream_of(&fake, "db").0.as_deref(), Some(REJECT_UPSTREAM));
+    }
+
+    #[test]
+    fn unreadable_stream_blocks_upstream_deletes() {
+        let mut fake = Fake::new();
+        fake.upstream("k8s-shop-web-80-aaaa");
+        fake.put(
+            "streams",
+            "bad",
+            "[streams.bad]\naddr = \"0.0.0.0:1\"\nupstream = 7\n",
+        );
+        let plan = Case::new().plan(&fake);
+        assert!(
+            plan.steps.iter().all(|s| s.what != "stale upstreams"),
+            "{:?}",
+            whats(&plan)
         );
     }
 

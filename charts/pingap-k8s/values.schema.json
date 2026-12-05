@@ -104,6 +104,8 @@
         "healthCheck": { "type": "string" },
         "maxTxnOps": { "type": "integer", "minimum": 2, "maximum": 1024 },
         "sessionPersistence": { "type": "boolean" },
+        "l4Routes": { "type": "boolean" },
+        "streams": { "$ref": "#/$defs/stringList" },
         "generateServers": {
           "type": "object",
           "additionalProperties": false,

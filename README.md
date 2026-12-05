@@ -110,7 +110,7 @@ The chart validates values against `values.schema.json` (unknown keys are reject
 |---|---|
 | ServiceAccount | used only by the controller |
 | Role + RoleBinding **per namespace** | `get/list/watch` on `services` and `endpointslices`. Namespaces come from `rbac.namespaces`, `gateway.namespaces` (with `gateway.enabled`) and every namespace in `config.upstreams` (`rbac.fromConfig: true`). With `events.enabled`, also `create/patch` on `events.k8s.io` `events` there and in the release namespace. With `gateway.enabled`, also `get/list/watch` on `secrets` (listener certificates, limited by `gateway.secretNames`) and `configmaps` (BackendTLSPolicy CA bundles, limited by `gateway.configMapNames`) in `gateway.namespaces`. |
-| ClusterRole + ClusterRoleBinding | only with `gateway.enabled`: `get/list/watch` on `gatewayclasses`, `gateways`, `listenersets`, `httproutes`, `grpcroutes`, `referencegrants` and `backendtlspolicies`; `patch` on the `/status` of all of them but `referencegrants`; `list/watch` on `namespaces`. Nothing else. |
+| ClusterRole + ClusterRoleBinding | only with `gateway.enabled`: `get/list/watch` on `gatewayclasses`, `gateways`, `listenersets`, `httproutes`, `grpcroutes`, `referencegrants` and `backendtlspolicies` (with `gateway.l4Routes` also `tlsroutes` and `tcproutes`); `patch` on the `/status` of all of them but `referencegrants`; `list/watch` on `namespaces`. Nothing else. |
 | GatewayClass | only with `gateway.enabled` (`gateway.className`, default `pingap`) |
 | ConfigMap | the controller config, rendered as TOML from `config` (or a Secret with `config.useSecret: true`) |
 | Deployment | 2 replicas, non-root, read-only root filesystem, all capabilities dropped, probes on `/healthz` and `/readyz` |
@@ -320,6 +320,8 @@ drain_terminating = true # every [defaults] key but resync can be set per upstre
 | `gateway.max_txn_ops` | `64` | operations per etcd transaction of the Gateway writer (2 to 1024; keep it below etcd's `--max-txn-ops`, 128 by default) |
 | `gateway.session_persistence` | `false` | honor the Experimental-channel `sessionPersistence` of route rules ([Session persistence](#session-persistence)) |
 | `gateway.generate_servers` | off | `[gateway.generate_servers]` with `enabled`, `listen` (`[::]`), `exclude_ports`, `pingap_namespace` (the controller's namespace) and `pingap_selector` (required): [generated servers](#generated-servers) |
+| `gateway.l4_routes` | `false` | TLS and TCP listeners, TLSRoutes and TCPRoutes on Pingap streams ([TLSRoute and TCPRoute](#tlsroute-and-tcproute)). Changing it needs a controller restart |
+| `gateway.streams` | `[]` | shared Pingap streams TLS and TCP listeners may be mapped onto; empty: every stored stream not in a group. A `[[gateway.groups]]` entry takes `streams` too |
 
 - `<name>` is the Pingap upstream name (`[A-Za-z0-9_-]+`). `<port>` is a Service port **name** or
   **number** (the `port` field, not `targetPort`) and is required. `weight` is a positive integer,
@@ -524,6 +526,9 @@ listener port of the shared servers that no Pingap server listens on gets one:
 |---|---|
 | HTTP on port N | `k8s-http-N`: `addr = "[::]:N"`, `enabled_h2 = true` (h2c, for GRPCRoutes) |
 | HTTPS on port N | `k8s-https-N`: the same plus `global_certificates = true` and `strict_sni = true` |
+| TLS Passthrough on port N (`l4_routes`) | stream `k8s-tls-N`: `addr = "[::]:N"` |
+| TLS Terminate on port N (`l4_routes`) | stream `k8s-tls-N`: the same plus `global_certificates = true` |
+| TCP on port N (`l4_routes`) | stream `k8s-tcp-N`: `addr = "[::]:N"` |
 
 - The server is written with the listener's locations, and deleted once no listener needs
   it. Pingap keeps listening on a deleted server until it restarts.
@@ -533,7 +538,7 @@ listener port of the shared servers that no Pingap server listens on gets one:
   reports `Programmed=False` with reason `Pending`. Restart Pingap to program it
   (`kubectl -n pingap-k8s rollout restart deployment/pingap-k8s-pingap`). The time is
   compared with the nodes' clocks, so keep them in sync (NTP).
-- Never generated: ports a hand-made server listens on (in any group, with either TLS
+- Never generated: ports a hand-made server or stream listens on (in any group, with either TLS
   setting), `exclude_ports` (the chart adds the quickstart admin port) and listeners of
   Gateways in a [server group](#server-groups). When listeners want a port both with and
   without TLS, the oldest Gateway decides and the other listener gets `PortUnavailable`.
@@ -551,6 +556,55 @@ gateway:
     enabled: true
     ports: [8443]   # quickstart Pingap: open these listener ports
 ```
+
+### TLSRoute and TCPRoute
+
+Pingap 0.17.0 added Layer 4 listeners, `[streams.*]`, next to its HTTP servers. With
+`gateway.l4_routes = true` (chart: `gateway.l4Routes`, which also grants read and status patch
+on `tlsroutes` and `tcproutes`), the controller programs them from TLS and TCP listeners:
+
+| Listener | Pingap stream on its port | Routes |
+|---|---|---|
+| `protocol: TLS`, `tls.mode: Passthrough` | a stream without `global_certificates` | TLSRoute hostnames become `sni_routes` entries; the TLS bytes go to the backends as they are |
+| `protocol: TLS`, `tls.mode: Terminate` | a stream with `global_certificates = true` | the same, after Pingap ends TLS with the listener's `certificateRefs` (written as `[certificates.*]` like for HTTPS) |
+| `protocol: TCP` | any stream | one TCPRoute becomes the stream's `upstream` |
+
+- A listener maps onto the stored streams of its group (`gateway.streams`, or the group's
+  `streams`) by port, and for TLS by `global_certificates`; with no such stream it gets
+  `Accepted=False` (`PortUnavailable`) unless [generated servers](#generated-servers) are on.
+- Each route rule's `backendRefs` become one upstream with the same name scheme and weights as
+  for HTTPRoutes; Pingap dials them over plain TCP. A backend that is not valid (missing
+  Service, cross-namespace without a ReferenceGrant from `TLSRoute` or `TCPRoute`, weight 0) is
+  dropped and the others take its share; with none left the hostname or stream goes to
+  `k8s-stream-reject` (`127.0.0.1:1`), which refuses the connection.
+- Hostnames: a TLSRoute hostname must match the listener hostname, like for HTTPRoutes.
+  `*.example.com` matches any depth of subdomain in Pingap. When two TLSRoutes want the same
+  hostname, the older route wins.
+- A TCP listener serves one TCPRoute: a newer one gets `Accepted=False`
+  (`NotAllowedByListeners`).
+- The controller edits only the entries it owns: `sni_routes` entries whose upstream starts with
+  `k8s-`, and `upstream` when a TCP listener uses the stream. Hand-made `sni_routes` entries
+  stay and win over a route with the same hostname; a hand-made `upstream` stays as the
+  fallback of a TLS stream. A stream with nothing else to forward to gets `k8s-stream-reject`,
+  since Pingap needs a target in every stream.
+- Target changes reload without a restart (`--autoreload`). Adding or removing a stream, or
+  changing its `addr` or TLS settings, needs a Pingap restart, as for servers.
+
+```toml
+# Hand-made streams for an existing Pingap (restart Pingap after adding them):
+[streams.tls]
+addr = "[::]:8443"
+upstream = "k8s-stream-reject"
+
+[streams.db]
+addr = "[::]:5432"
+upstream = "k8s-stream-reject"
+```
+
+Not supported: UDPRoute (Pingap has no UDP listeners), `TLSRouteModeMixed` (a Pingap stream
+either ends TLS or not), client certificate validation (`frontendValidation`) on TLS
+listeners, BackendTLSPolicy and `appProtocol` for TLSRoute and TCPRoute backends (the bytes are
+forwarded as they are), and more than one TCPRoute per listener.
 
 ### Session persistence
 
@@ -691,11 +745,11 @@ ignored.
 `HTTPRouteRequestMirror`, `HTTPRouteRequestMultipleMirrors`,
 `HTTPRouteRequestPercentageMirror`, `HTTPRouteRequestTimeout`,
 `HTTPRouteResponseHeaderModification`, `HTTPRouteRetryConnectionError`,
-`HTTPRouteSchemeRedirect`, `ListenerSet`, `ReferenceGrant`.
+`HTTPRouteSchemeRedirect`, `ListenerSet`, `ReferenceGrant`, and with `gateway.l4_routes`
+also `TCPRoute`, `TLSRoute` and `TLSRouteModeTerminate`.
 
-Not supported: TCPRoute, UDPRoute and TLSRoute (passthrough and terminate; Pingap gained L4
-TCP and TLS SNI passthrough listeners, `[streams.*]`, in 0.17.0, which the controller does not
-program yet), method matching and regex
+Not supported: UDPRoute, `TLSRouteModeMixed` (see [TLSRoute and TCPRoute](#tlsroute-and-tcproute)),
+method matching and regex
 header or query matches, `HTTPRouteRetryCodes`, retry backoff, BackendTLSPolicy SAN validation,
 filters that differ between the weighted backendRefs of a rule, and session persistence other
 than session cookies (see [Session persistence](#session-persistence); it has no supported
@@ -942,7 +996,7 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
     etcdctl role grant-permission pingap-k8s readwrite /pingap/upstreams/ --prefix=true
     etcdctl role grant-permission pingap-k8s readwrite /pingap-k8s-election/ --prefix=true
     # With gateway.enabled, also the entries it generates:
-    for c in servers locations plugins certificates; do
+    for c in servers streams locations plugins certificates; do
       etcdctl role grant-permission pingap-k8s readwrite /pingap/$c/ --prefix=true
     done
     etcdctl user add pingap-k8s --no-password   # authenticated by the certificate CN

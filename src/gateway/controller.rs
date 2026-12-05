@@ -25,8 +25,8 @@
 //!    re-reads and re-plans up to [`APPLY_ATTEMPTS`] times, then the pass is retried
 //!    with backoff (0.5 s doubling to 30 s);
 //! 6. the leader writes the status of the handled GatewayClasses, Gateways,
-//!    ListenerSets, HTTPRoutes and BackendTLSPolicies where it differs from the
-//!    stored one.
+//!    ListenerSets, HTTPRoutes, GRPCRoutes, TLSRoutes, TCPRoutes and BackendTLSPolicies
+//!    where it differs from the stored one.
 //!
 //! Followers run steps 1 to 5 without applying, so their gauges and the endpoint
 //! writer's desired state are ready for a promotion; they never write to etcd or to the
@@ -51,7 +51,7 @@ use tracing::{debug, info, warn};
 use crate::config::{Config, UpstreamConfig};
 use crate::gateway::model::{
     ApplyOutcome, Desired, GatewaySource, GeneratedUpstreams, ObjectKey, PingapStore, Plan,
-    Referenced, SecretSource, ServerGeneration, ServerInfo, StatusPublisher, Stored,
+    Referenced, SecretSource, ServerGeneration, ServerInfo, StatusPublisher, Stored, StreamInfo,
     TranslateInput, TranslateOptions, is_owned,
 };
 use crate::gateway::{plan, render, translate};
@@ -104,6 +104,8 @@ impl ControllerSettings {
                     listen: g.listen.clone(),
                     exclude_ports: g.exclude_ports.clone(),
                 }),
+                l4_routes: gateway.l4_routes,
+                streams: gateway.streams.clone(),
             },
         })
     }
@@ -122,6 +124,8 @@ impl PartialEq for ControllerSettings {
             && a.groups == b.groups
             && a.session_persistence == b.session_persistence
             && a.generate_servers == b.generate_servers
+            && a.l4_routes == b.l4_routes
+            && a.streams == b.streams
     }
 }
 
@@ -254,6 +258,8 @@ struct Objects {
     gateways: Vec<Arc<crate::gateway::api::gateways::Gateway>>,
     routes: Vec<Arc<crate::gateway::api::httproutes::HttpRoute>>,
     grpc_routes: Vec<Arc<crate::gateway::api::grpcroutes::GrpcRoute>>,
+    tls_routes: Vec<Arc<crate::gateway::api::tlsroutes::TlsRoute>>,
+    tcp_routes: Vec<Arc<crate::gateway::api::tcproutes::TcpRoute>>,
     listener_sets: Vec<Arc<crate::gateway::api::listenersets::ListenerSet>>,
     grants: Vec<Arc<crate::gateway::api::referencegrants::ReferenceGrant>>,
     policies: Vec<Arc<crate::gateway::api::backendtlspolicies::BackendTlsPolicy>>,
@@ -481,6 +487,8 @@ where
             gateways: g.gateways(),
             routes: g.routes(),
             grpc_routes: g.grpc_routes(),
+            tls_routes: g.tls_routes(),
+            tcp_routes: g.tcp_routes(),
             listener_sets: g.listener_sets(),
             grants: g.grants(),
             policies: g.backend_tls_policies(),
@@ -504,6 +512,8 @@ where
             gateways: &objects.gateways,
             routes: &objects.routes,
             grpc_routes: &objects.grpc_routes,
+            tls_routes: &objects.tls_routes,
+            tcp_routes: &objects.tcp_routes,
             listener_sets: &objects.listener_sets,
             grants: &objects.grants,
             namespaces: &objects.namespaces,
@@ -512,6 +522,7 @@ where
             policies: &objects.policies,
             config_maps: &no_config_maps,
             servers: &[],
+            streams: &[],
             plugins: &no_plugins,
             options,
         });
@@ -542,7 +553,9 @@ where
                 .await
                 .context("reading the Pingap entries")?;
             let plugins = plugin_names(&stored);
-            let servers = server_infos(&stored, &self.parts.gateways.pingap_pods());
+            let pods = self.parts.gateways.pingap_pods();
+            let servers = server_infos(&stored, &pods);
+            let streams = stream_infos(&stored, &pods);
             let services: BTreeMap<ServiceKey, Arc<Service>> = referenced
                 .services
                 .iter()
@@ -558,6 +571,8 @@ where
                 gateways: &objects.gateways,
                 routes: &objects.routes,
                 grpc_routes: &objects.grpc_routes,
+                tls_routes: &objects.tls_routes,
+                tcp_routes: &objects.tcp_routes,
                 listener_sets: &objects.listener_sets,
                 grants: &objects.grants,
                 namespaces: &objects.namespaces,
@@ -566,6 +581,7 @@ where
                 policies: &objects.policies,
                 config_maps: &config_maps,
                 servers: &servers,
+                streams: &streams,
                 plugins: &plugins,
                 options,
             });
@@ -746,6 +762,32 @@ where
                 }
             }
         }
+        for route in &objects.tls_routes {
+            let key = object_key(&route.metadata);
+            let Some(want) = desired.status.tls_routes.get(&key) else {
+                continue;
+            };
+            match status.publish_tls_route(route, want).await {
+                Ok(true) => debug!(tlsroute = %key, "TLSRoute status updated"),
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(tlsroute = %key, "updating the TLSRoute status failed: {err:#}")
+                }
+            }
+        }
+        for route in &objects.tcp_routes {
+            let key = object_key(&route.metadata);
+            let Some(want) = desired.status.tcp_routes.get(&key) else {
+                continue;
+            };
+            match status.publish_tcp_route(route, want).await {
+                Ok(true) => debug!(tcproute = %key, "TCPRoute status updated"),
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(tcproute = %key, "updating the TCPRoute status failed: {err:#}")
+                }
+            }
+        }
         for policy in &objects.policies {
             let key = object_key(&policy.metadata);
             let Some(want) = desired.status.policies.get(&key) else {
@@ -795,6 +837,30 @@ fn server_infos(stored: &Stored, pingap_pods: &[Arc<Pod>]) -> Vec<ServerInfo> {
                 ),
                 Some(info) if is_owned(name) => {
                     info.live = render::server_written_at(&entry.value, name)
+                        .is_none_or(|written| pods_started_after(pingap_pods, written));
+                }
+                Some(_) => {}
+            }
+            info
+        })
+        .collect()
+}
+
+/// The stored streams a TLS or TCP listener can be mapped onto; a generated one is live
+/// as a generated server is ([`server_infos`]).
+fn stream_infos(stored: &Stored, pingap_pods: &[Arc<Pod>]) -> Vec<StreamInfo> {
+    stored
+        .streams
+        .iter()
+        .filter_map(|(name, entry)| {
+            let mut info = render::stream_info(&entry.value, name);
+            match &mut info {
+                None => debug!(
+                    stream = name,
+                    "stream has no readable TCP addr; not used for listeners"
+                ),
+                Some(info) if is_owned(name) => {
+                    info.live = render::stream_written_at(&entry.value, name)
                         .is_none_or(|written| pods_started_after(pingap_pods, written));
                 }
                 Some(_) => {}
@@ -1105,6 +1171,20 @@ mod tests {
         ) -> anyhow::Result<bool> {
             Ok(false)
         }
+        async fn publish_tls_route(
+            &self,
+            _route: &crate::gateway::api::tlsroutes::TlsRoute,
+            _status: &HttpRouteStatus,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn publish_tcp_route(
+            &self,
+            _route: &crate::gateway::api::tcproutes::TcpRoute,
+            _status: &HttpRouteStatus,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
         async fn publish_backend_tls_policy(
             &self,
             _policy: &BackendTlsPolicy,
@@ -1163,6 +1243,8 @@ mod tests {
                 groups: vec![],
                 session_persistence: false,
                 generate_servers: None,
+                l4_routes: false,
+                streams: vec![],
             },
         }
     }
@@ -1615,6 +1697,43 @@ mod tests {
         assert_eq!(
             live(&[pingap_pod(true, &[after])]),
             vec![("http".into(), true), ("k8s-http-8081".into(), true)]
+        );
+
+        // Streams the same way.
+        stored.streams.insert(
+            "db".into(),
+            entry("[streams.db]\naddr = \"0.0.0.0:5432\"\nupstream = \"u\"\n".into()),
+        );
+        stored.streams.insert(
+            "k8s-tls-9443".into(),
+            entry(render::render_stream(
+                "k8s-tls-9443",
+                &crate::gateway::model::GeneratedStream {
+                    port: 9443,
+                    terminate: true,
+                    tcp: false,
+                    listen: "[::]".into(),
+                },
+                &Default::default(),
+                written,
+            )),
+        );
+        let streams = |pods: &[Arc<Pod>]| -> Vec<(String, bool, bool)> {
+            stream_infos(&stored, pods)
+                .into_iter()
+                .map(|s| (s.name, s.terminate, s.live))
+                .collect()
+        };
+        assert_eq!(
+            streams(&[pingap_pod(true, &[before])]),
+            vec![
+                ("db".into(), false, true),
+                ("k8s-tls-9443".into(), true, false)
+            ]
+        );
+        assert_eq!(
+            streams(&[pingap_pod(true, &[after])])[1],
+            ("k8s-tls-9443".into(), true, true)
         );
     }
 }

@@ -7,6 +7,15 @@ patch times ten plus our own release number, which keeps every version valid sem
 0.17.0 gives 0.17.0 to 0.17.9, Pingap 0.17.1 gives 0.17.10 to 0.17.19, and Pingap 0.16.2 gave
 0.16.20 to 0.16.29 as before. 0.16.21 was never released; its entries are part of this release.
 
+- Gateway API: TLSRoute and TCPRoute (Standard channel in v1.7.0) on Pingap streams
+  (`[streams.*]`, new in Pingap 0.17.0), off by default: turn it on with
+  `[gateway] l4_routes = true` (chart: `gateway.l4Routes`). TLS Passthrough listeners map
+  TLSRoute hostnames to the stream's `sni_routes`, TLS Terminate listeners do the same on a
+  stream with `global_certificates` and the listener's certificates, and a TCP listener
+  forwards to its TCPRoute's backends. Listeners map onto streams by port (`[gateway] streams`
+  and the groups' `streams`), and generated servers add `k8s-tls-<port>` and `k8s-tcp-<port>`
+  streams. The GatewayClass then lists `TCPRoute`, `TLSRoute` and `TLSRouteModeTerminate`.
+  UDPRoute stays unsupported: Pingap has no UDP listeners.
 - Pingap 0.17.0 is the quickstart default and the version the e2e and conformance suites run
   against. Pingap 0.17.0 runs HTTP/2 upstreams (gRPC) with up to 100 streams per connection
   instead of 1 by default.
