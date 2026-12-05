@@ -1,6 +1,7 @@
 # pingap-k8s
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/mehdyhaghy/pingap-k8s/badge)](https://scorecard.dev/viewer/?uri=github.com/mehdyhaghy/pingap-k8s)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17530/badge)](https://www.bestpractices.dev/projects/17530)
 
 Kubernetes endpoint discovery and [Gateway API](https://gateway-api.sigs.k8s.io/) routing for
 [Pingap](https://github.com/vicanso/pingap).

@@ -7,7 +7,6 @@ what has shipped. Ideas and priorities are discussed in issues: open one to prop
 
 - Submit the Gateway API conformance report so the project is listed as a conformant
   implementation.
-- The OpenSSF Best Practices badge.
 
 ## Next (first half of 2027)
 
