@@ -354,8 +354,9 @@ docker run --rm -v "$PWD/config.toml:/config.toml:ro" ghcr.io/mehdyhaghy/pingap-
 
 ## Pingap side
 
-- Tested with Pingap 0.16.2 (the quickstart default). The controller version tells you the
-  Pingap version it was tested with: `0.16.2x` means Pingap 0.16.2
+- Tested with Pingap 0.17.0 (the quickstart default). The controller version tells you the
+  Pingap version it was tested with: the patch divided by ten is the Pingap patch, so `0.17.0`
+  to `0.17.9` mean Pingap 0.17.0 and `0.16.2x` means Pingap 0.16.2
   (see [CONTRIBUTING.md](CONTRIBUTING.md#releasing)).
 - Create each owned upstream once, in the admin UI or by hand, with the fields you want (health
   check, timeouts, algorithm). Leave `discovery` empty (static). Or let the controller create a
@@ -692,9 +693,9 @@ ignored.
 `HTTPRouteResponseHeaderModification`, `HTTPRouteRetryConnectionError`,
 `HTTPRouteSchemeRedirect`, `ListenerSet`, `ReferenceGrant`.
 
-Not supported: TCPRoute, UDPRoute and TLSRoute (passthrough and terminate; Pingap 0.16.2 is an
-HTTP-only L7 proxy, and L4 was declined upstream in
-[vicanso/pingap#159](https://github.com/vicanso/pingap/issues/159)), method matching and regex
+Not supported: TCPRoute, UDPRoute and TLSRoute (passthrough and terminate; Pingap gained L4
+TCP and TLS SNI passthrough listeners, `[streams.*]`, in 0.17.0, which the controller does not
+program yet), method matching and regex
 header or query matches, `HTTPRouteRetryCodes`, retry backoff, BackendTLSPolicy SAN validation,
 filters that differ between the weighted backendRefs of a rule, and session persistence other
 than session cookies (see [Session persistence](#session-persistence); it has no supported

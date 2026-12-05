@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Checks that the release version follows the Pingap version: the version is the
-# Pingap version the release is tested with plus one more digit, our own release
-# number for that Pingap version (0 to 9). Pingap 0.16.2 gives 0.16.20, 0.16.21, ...
+# Checks that the release version follows the Pingap version: major and minor are
+# Pingap's, and the patch is Pingap's patch times 10 plus our own release number
+# for that Pingap version (0 to 9). Pingap 0.16.2 gives 0.16.20 to 0.16.29;
+# Pingap 0.17.0 gives 0.17.0 to 0.17.9; Pingap 0.17.1 gives 0.17.10 to 0.17.19.
 # The Pingap version is pingap.image.tag in the chart values. Also checks that
 # Cargo.toml, Chart.yaml version and Chart.yaml appVersion agree.
 # Prints the version on success.
@@ -27,12 +28,19 @@ err() { echo "version check: $*" >&2; fail=1; }
 [ "$app_version" = "$cargo_version" ] || err "$CHART/Chart.yaml appVersion $app_version does not match Cargo.toml $cargo_version"
 
 if [ -n "$cargo_version" ] && [ -n "$pingap_version" ]; then
-    if ! [[ "$pingap_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if ! [[ "$pingap_version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
         err "pingap.image.tag $pingap_version is not a Pingap release version (x.y.z)"
-    elif ! [[ "$cargo_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+[0-9]$ ]]; then
-        err "version $cargo_version is not <Pingap version><digit>, for example ${pingap_version}0"
-    elif [ "${cargo_version%?}" != "$pingap_version" ]; then
-        err "version $cargo_version does not follow Pingap $pingap_version (expected ${pingap_version}0 to ${pingap_version}9)"
+    else
+        p_minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+        p_patch="${BASH_REMATCH[3]}"
+        first=$((10#$p_patch * 10))
+        last=$((first + 9))
+        expected="${p_minor}.${first} to ${p_minor}.${last}"
+        if ! [[ "$cargo_version" =~ ^([0-9]+\.[0-9]+)\.(0|[1-9][0-9]*)$ ]]; then
+            err "version $cargo_version is not x.y.z, for example ${p_minor}.${first}"
+        elif [ "${BASH_REMATCH[1]}" != "$p_minor" ] || [ "$((BASH_REMATCH[2] / 10))" != "$((10#$p_patch))" ]; then
+            err "version $cargo_version does not follow Pingap $pingap_version (expected $expected)"
+        fi
     fi
 fi
 

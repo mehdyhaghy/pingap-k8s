@@ -114,16 +114,17 @@ conformance suites.
 
 ## Releasing
 
-Versions follow Pingap: a release is the Pingap version it is tested with plus one more digit,
-our own release number for that Pingap version. Releases tested with Pingap 0.16.1 are `0.16.10`,
-`0.16.11`, ... up to `0.16.19`; the first release for Pingap 0.16.2 is `0.16.20`. The Pingap
-version is `pingap.image.tag` in the chart values (the quickstart default). `make version-check`
+Versions follow Pingap: a release has the major and minor version of the Pingap version it is
+tested with, and as patch that Pingap patch times ten plus our own release number for that Pingap
+version (0 to 9). Releases tested with Pingap 0.16.2 are `0.16.20`, `0.16.21`, ... up to
+`0.16.29`; releases for Pingap 0.17.0 are `0.17.0` to `0.17.9`, and the first release for
+Pingap 0.17.1 is `0.17.10`. The Pingap version is `pingap.image.tag` in the chart values (the quickstart default). `make version-check`
 (part of `make check` and CI) checks this.
 
 1. Bump the version in three places to the same value: `[workspace.package] version` in
    `Cargo.toml` (the controller and the plugin crate), and `version` and `appVersion` in
    `charts/pingap-k8s/Chart.yaml`. For a new Pingap version, also set
-   `pingap.image.tag` in `charts/pingap-k8s/values.yaml` and start again at digit 0. Run
+   `pingap.image.tag` in `charts/pingap-k8s/values.yaml` and start again at release number 0. Run
    `cargo check` to update `Cargo.lock`, then `make manifests` and `make check`. Move the
    CHANGELOG `Unreleased` entries under the new version.
 2. Commit, merge to `main`, then tag and push the tag:

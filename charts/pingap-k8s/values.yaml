@@ -372,7 +372,7 @@ pingap:
   image:
     # The Debian based image: the seed step below needs its shell.
     repository: vicanso/pingap
-    tag: "0.16.2"
+    tag: "0.17.0"
     pullPolicy: IfNotPresent
   # etcd URL for Pingap. Empty: the controller's URL (etcd.url, or the one built
   # for the bundled etcd). Pingap's client TLS Secret is mounted at the same

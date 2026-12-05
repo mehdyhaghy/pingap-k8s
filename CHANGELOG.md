@@ -1,7 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.17.0 (2026-12-05)
 
+Tested with Pingap 0.17.0 (`pingap.image.tag`). Versions still follow Pingap, now as Pingap's
+patch times ten plus our own release number, which keeps every version valid semver: Pingap
+0.17.0 gives 0.17.0 to 0.17.9, Pingap 0.17.1 gives 0.17.10 to 0.17.19, and Pingap 0.16.2 gave
+0.16.20 to 0.16.29 as before. 0.16.21 was never released; its entries are part of this release.
+
+- Pingap 0.17.0 is the quickstart default and the version the e2e and conformance suites run
+  against. Pingap 0.17.0 runs HTTP/2 upstreams (gRPC) with up to 100 streams per connection
+  instead of 1 by default.
+- The minimum Rust version for building is 1.95 (kube 5.2). Updated dependencies, the Rust
+  1.100 build image and the pinned GitHub Actions.
 - Removed the deprecated `ipv4_only` option; use `ip_family` (`"ipv4"` or `"primary"`). A
   config or chart values that still set it are rejected. The chart now sets `ip_family: primary`.
 - Gateway API: editing the `locations` of a hand-made Pingap server whose array holds
@@ -53,8 +63,6 @@
 - Error messages no longer show the etcd password when the URL writes the parameter name
   encoded (`pass%77ord=...`): the name is now decoded before it is redacted, as the parser
   reads it.
-
-## 0.16.21 (2026-11-08)
 
 - kubectl plugin on Windows: `kubectl-pingap_<version>_windows_amd64.zip` in every release and
   in the krew manifest.

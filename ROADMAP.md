@@ -30,7 +30,7 @@ what has shipped. Ideas and priorities are discussed in issues: open one to prop
 
 ## Later
 
-- TLSRoute and TCPRoute if Pingap gains L4 proxying.
+- TLSRoute and TCPRoute on the L4 listeners (`[streams.*]`) that Pingap added in 0.17.0.
 - A 1.0 release once the configuration, the chart values and the Gateway API support are
   stable and the project has production adopters.
 
