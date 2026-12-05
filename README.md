@@ -633,7 +633,13 @@ upstream = "k8s-stream-reject"
 Not supported: UDPRoute (Pingap has no UDP listeners), `TLSRouteModeMixed` (a Pingap stream
 either ends TLS or not), client certificate validation (`frontendValidation`) on TLS
 listeners, BackendTLSPolicy and `appProtocol` for TLSRoute and TCPRoute backends (the bytes are
-forwarded as they are).
+forwarded as they are). A TLS listener in `Terminate` mode and one in `Passthrough` mode on the
+same port of one Gateway both get `Accepted=False` with `ProtocolConflict`.
+
+Gateways on the same servers share a stream per port: their TLSRoute hostnames are merged into
+its `sni_routes`, so a `*.com` route of one Gateway also takes `other.com` connections sent to
+another. Give a Gateway that must not share hostnames a [server group](#server-groups) with
+streams of its own.
 
 #### TLS Passthrough and HTTPS on one port
 
@@ -651,10 +657,10 @@ trusted_proxies = ["127.0.0.1"]
 [streams.gw-443]
 addr = "[::]:443"
 upstream = "gw-443-https"
-send_proxy_protocol = "v2"   # the HTTPS server sees the client address
 
 [upstreams.gw-443-https]
 addrs = ["127.0.0.1:10443"]
+send_proxy_protocol = "v2"   # the HTTPS server sees the client address
 
 [servers.gw-443]
 addr = "127.0.0.1:10443"
@@ -671,6 +677,8 @@ server_ports = ["443:10443"]
 - `server_ports` applies to HTTP and HTTPS listeners of the shared servers; TLS and TCP
   listeners stay on the stream of their own port. In a server group, `ports` maps the
   Service port to the server instead.
+- Set `send_proxy_protocol` on the fallback upstream, not on the stream: on the stream, the
+  TLS Passthrough backends would get the PROXY protocol header too.
 - A hostname in `sni_routes` is passed through even when an HTTPS listener has it too: give
   the TLS and HTTPS listeners different hostnames.
 - A Gateway with both an HTTPS and a TLS listener on the port gets `ProtocolConflict` on them;

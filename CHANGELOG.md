@@ -27,7 +27,16 @@ patch times ten plus our own release number, which keeps every version valid sem
   forwards to its TCPRoute's backends. Listeners map onto streams by port (`[gateway] streams`
   and the groups' `streams`), and generated servers add `k8s-tls-<port>` and `k8s-tcp-<port>`
   streams. The GatewayClass then lists `TCPRoute`, `TLSRoute` and `TLSRouteModeTerminate`.
-  UDPRoute stays unsupported: Pingap has no UDP listeners.
+  UDPRoute stays unsupported: Pingap has no UDP listeners. Every TCPRoute a listener allows
+  is accepted; the oldest one gets the traffic. TLS listeners of both modes on one port of a
+  Gateway get `ProtocolConflict`.
+- Gateway API: `[gateway] server_ports` (chart: `gateway.serverPorts`) serves TLS Passthrough
+  and HTTPS listeners on one port: a stream on the port passes TLSRoute hostnames through and
+  sends the rest to the HTTPS server on an internal port (README, "TLS Passthrough and HTTPS on
+  one port").
+- Gateway API: a listener of a ListenerSet that loses to a listener of its Gateway or of an
+  older ListenerSet no longer conflicts the other listeners of its set, and a conflicted
+  listener reports no `supportedKinds`.
 - Pingap 0.17.0 is the quickstart default and the version the e2e and conformance suites run
   against. Pingap 0.17.0 runs HTTP/2 upstreams (gRPC) with up to 100 streams per connection
   instead of 1 by default.

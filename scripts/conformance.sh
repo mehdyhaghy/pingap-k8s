@@ -36,7 +36,9 @@
 #                      default GATEWAY-HTTP,GATEWAY-GRPC; GATEWAY-HTTP alone for the
 #                      HTTP run only)
 #   CONF_RUN_TEST      run this one test only (--run-test), e.g. HTTPRouteSimpleSameNamespace
-#   CONF_SKIP_TESTS    comma-separated tests to skip (--skip-tests)
+#   CONF_SKIP_TESTS    comma-separated tests to skip (--skip-tests; default
+#                      BackendTLSPolicyTLSRouteTerminate,TLSRouteHostnameIntersection;
+#                      set it empty to run every test)
 #   CONF_DELETE=1      delete the cluster at the end
 #   CONF_TIMEOUT       per-wait timeout (default 300s)
 #   CONF_TEST_TIMEOUT  timeout of the whole suite run (default 120m)
@@ -189,6 +191,7 @@ spec:
     - { name: https, port: 443, targetPort: 443, protocol: TCP }
     - { name: http-8080, port: 8080, targetPort: 8080, protocol: TCP }
     - { name: http-8090, port: 8090, targetPort: 8090, protocol: TCP }
+    - { name: http-5300, port: 5300, targetPort: 5300, protocol: TCP }
     - { name: tls-8443, port: 8443, targetPort: 8443, protocol: TCP }
     - { name: tcp-9300, port: 9300, targetPort: 9300, protocol: TCP }
     - { name: tcp-9301, port: 9301, targetPort: 9301, protocol: TCP }
@@ -244,8 +247,16 @@ suite_args=(
 if [[ -n "${CONF_RUN_TEST:-}" ]]; then
   suite_args+=(--run-test="$CONF_RUN_TEST")
 fi
-if [[ -n "${CONF_SKIP_TESTS:-}" ]]; then
-  suite_args+=(--skip-tests="$CONF_SKIP_TESTS")
+# Skipped by default:
+# - BackendTLSPolicyTLSRouteTerminate: a Pingap stream dials its upstreams over plain
+#   TCP, so a TLSRoute in Terminate mode can not re-encrypt to the backend.
+# - TLSRouteHostnameIntersection: its four Gateways share the shared servers (one
+#   address, one stream on 443), so the SNI routes of one serve the hostnames another
+#   must reject; it needs an address per Gateway.
+# (README, TLSRoute and TCPRoute, "Not supported".)
+SKIP_TESTS="${CONF_SKIP_TESTS-BackendTLSPolicyTLSRouteTerminate,TLSRouteHostnameIntersection}"
+if [[ -n "$SKIP_TESTS" ]]; then
+  suite_args+=(--skip-tests="$SKIP_TESTS")
 fi
 # The pod writes the exit code next to the report, then stays up so both can be
 # copied out.

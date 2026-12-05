@@ -667,8 +667,10 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
                     place.as_ref(),
                 ));
             }
-            mark_conflicts(&mut listeners, &set_indices);
+            // Listeners that lose to the Gateway's or an older set's first, so they
+            // do not conflict the rest of this set too.
             mark_precedence_conflicts(&mut listeners, &earlier, &set_indices);
+            mark_conflicts(&mut listeners, &set_indices);
             let valid = set_indices
                 .iter()
                 .filter(|&&i| listeners[i].valid())
@@ -2467,7 +2469,8 @@ fn route_kind(kind: &str) -> GatewayStatusListenersSupportedKinds {
 /// `GatewaySpec.listeners` "MAY merge separate Gateways" case), and their routes are
 /// served side by side.
 fn mark_conflicts(listeners: &mut [Listener<'_>], indices: &[usize]) {
-    let candidates = |l: &Listener<'_>| l.supported_protocol && l.accepted.is_ok();
+    let candidates =
+        |l: &Listener<'_>| l.supported_protocol && open_for_conflicts(l) && l.conflicted.is_none();
     let mut found: Vec<(usize, &'static str, String)> = Vec::new();
     for &i in indices {
         let l = &listeners[i];
@@ -2480,7 +2483,7 @@ fn mark_conflicts(listeners: &mut [Listener<'_>], indices: &[usize]) {
             if i == j || !candidates(o) || o.spec.port != l.spec.port {
                 continue;
             }
-            if o.spec.protocol != l.spec.protocol {
+            if protocols_differ(o.spec, l.spec) {
                 found.push((
                     i,
                     "ProtocolConflict",
@@ -2515,7 +2518,7 @@ fn mark_conflicts(listeners: &mut [Listener<'_>], indices: &[usize]) {
 fn mark_precedence_conflicts(listeners: &mut [Listener<'_>], earlier: &[usize], later: &[usize]) {
     for &i in later {
         let l = &listeners[i];
-        if l.conflicted.is_some() || (l.accepted.is_err() && l.supported_protocol) {
+        if l.conflicted.is_some() || (!open_for_conflicts(l) && l.supported_protocol) {
             continue;
         }
         let found = earlier.iter().find_map(|&j| {
@@ -2523,7 +2526,7 @@ fn mark_precedence_conflicts(listeners: &mut [Listener<'_>], earlier: &[usize], 
             if !o.claims_port() || o.spec.port != l.spec.port {
                 return None;
             }
-            if o.spec.protocol != l.spec.protocol {
+            if protocols_differ(o.spec, l.spec) {
                 return Some((
                     "ProtocolConflict",
                     format!(
@@ -2545,6 +2548,31 @@ fn mark_precedence_conflicts(listeners: &mut [Listener<'_>], earlier: &[usize], 
         if found.is_some() {
             listeners[i].conflicted = found;
         }
+    }
+}
+
+/// Listeners on one port that cannot be served together: different protocols, or TLS
+/// listeners of different modes (a Pingap stream either ends TLS or passes it on; no
+/// `TLSRouteModeMixed`).
+fn protocols_differ(a: &GatewayListeners, b: &GatewayListeners) -> bool {
+    a.protocol != b.protocol || (a.protocol == "TLS" && is_passthrough(a) != is_passthrough(b))
+}
+
+/// Checked for conflicts: accepted, or not accepted only for lack of a Pingap server or
+/// stream on its port (a conflict is the better reason then).
+fn open_for_conflicts(l: &Listener<'_>) -> bool {
+    match &l.accepted {
+        Ok(()) => true,
+        Err((reason, _)) => *reason == "PortUnavailable",
+    }
+}
+
+/// The `supportedKinds` reported for a listener: none while it is conflicted.
+fn reported_kinds(l: &Listener<'_>) -> Vec<GatewayStatusListenersSupportedKinds> {
+    if l.conflicted.is_some() {
+        Vec::new()
+    } else {
+        l.supported_kinds.clone()
     }
 }
 
@@ -2659,7 +2687,7 @@ fn gateway_status(
             attached_routes: i32::try_from(l.attached.len()).unwrap_or(i32::MAX),
             conditions: listener_conditions(l, generation),
             name: l.spec.name.clone(),
-            supported_kinds: Some(l.supported_kinds.clone()),
+            supported_kinds: Some(reported_kinds(l)),
         })
         .collect();
 
@@ -2850,7 +2878,7 @@ fn listener_set_status(
                     conditions: listener_conditions(l, generation),
                     name: l.spec.name.clone(),
                     supported_kinds: Some(
-                        l.supported_kinds
+                        reported_kinds(l)
                             .iter()
                             .map(|k| ListenerSetStatusListenersSupportedKinds {
                                 group: k.group.clone(),
@@ -9542,6 +9570,71 @@ mod tests {
                 .get("gw-443")
                 .is_none_or(|l| l.is_empty())
         );
+    }
+
+    #[test]
+    fn listener_set_tcp_listener_loses_to_the_gateway_alone() {
+        // ListenerSetProtocolConflict with `l4_routes`: the TCP listener on the
+        // Gateway's HTTP port conflicts, the other listeners of its set stay valid.
+        let mut g = parent_gateway("Same");
+        g.spec.listeners.push(
+            serde_json::from_value(http_listener("other", 80, Some("other.example.com"))).unwrap(),
+        );
+        let d = l4_world()
+            .gw(g)
+            .ls(listener_set(
+                "ns",
+                "first",
+                1,
+                json!({"name": "gw"}),
+                json!([
+                    http_listener("a", 80, Some("a.example.com")),
+                    {"name": "tcp", "port": 80, "protocol": "TCP"},
+                    http_listener("b", 80, Some("b.example.com")),
+                ]),
+            ))
+            .run();
+        for l in ["a", "b"] {
+            assert_eq!(
+                ls_listener_cond(&d, "ns", "first", l, "Accepted"),
+                tf("True", "Accepted"),
+                "{l}"
+            );
+        }
+        assert_eq!(
+            ls_listener_cond(&d, "ns", "first", "tcp", "Conflicted"),
+            tf("True", "ProtocolConflict")
+        );
+        assert_eq!(ls_cond(&d, "ns", "first", "Accepted").0, "True");
+        assert_eq!(attached_sets(&d), Some(1));
+    }
+
+    #[test]
+    fn tls_listeners_of_both_modes_on_one_port_conflict() {
+        let w = l4_world().gw(gateway(
+            "ns",
+            "gw",
+            0,
+            json!([
+                tls_listener("term", 8443, Some("t.example.com"), "Terminate"),
+                tls_listener("pass", 8443, Some("p.example.com"), "Passthrough"),
+            ]),
+        ));
+        let d = w.run();
+        for l in ["term", "pass"] {
+            assert_eq!(
+                listener_cond(&d, "gw", l, "Accepted"),
+                tf("False", "ProtocolConflict")
+            );
+            assert_eq!(
+                listener_cond(&d, "gw", l, "Conflicted"),
+                tf("True", "ProtocolConflict")
+            );
+            assert_eq!(
+                listener_status(&d, "gw", l).supported_kinds.as_deref(),
+                Some(&[][..])
+            );
+        }
     }
 
     #[test]

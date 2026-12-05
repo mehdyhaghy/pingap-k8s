@@ -82,7 +82,7 @@ pingap:
       - name: net.ipv4.ip_unprivileged_port_start
         value: "0"
   networkPolicy:
-    extraPorts: [443, 8080, 8090, 8443, 9300, 9301, 9302, 9310, 9311, 9312, 9313, 9320, 9321]
+    extraPorts: [443, 5300, 8080, 8090, 8443, 9300, 9301, 9302, 9310, 9311, 9312, 9313, 9320, 9321]
   seed:
     enabled: true
     # One server per listener port of the conformance Gateways: 80, 8080 and 8090
@@ -95,6 +95,7 @@ pingap:
       [basic]
       grace_period = "30s"
       graceful_shutdown_timeout = "10s"
+      # The HTTPS server gw-443 takes PROXY protocol from the stream gw-443.
       trusted_proxies = ["127.0.0.1"]
 
       [servers.gw-80]
@@ -110,10 +111,16 @@ pingap:
       [streams.gw-443]
       addr = "[::]:443"
       upstream = "gw-443-https"
-      send_proxy_protocol = "v2"
 
+      # PROXY protocol on the upstream, not the stream: only the HTTPS server gets it,
+      # not the TLS Passthrough backends.
       [upstreams.gw-443-https]
       addrs = ["127.0.0.1:10443"]
+      send_proxy_protocol = "v2"
+
+      # The HTTP listener of TCPRouteInvalidNonTCPListener.
+      [servers.gw-5300]
+      addr = "[::]:5300"
 
       [servers.gw-8080]
       addr = "[::]:8080"
