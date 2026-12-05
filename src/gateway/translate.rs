@@ -1061,9 +1061,10 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
 /// - A TLSRoute hostname (intersected with the listener hostname) becomes an
 ///   `sni_routes` entry to the route's upstream. On a hostname two routes share, the
 ///   older route wins.
-/// - A TCPRoute becomes the stream's `upstream`. A listener serves one TCPRoute: a newer
-///   one is not accepted there (`NotAllowedByListeners`). Two TCP listeners of different
-///   Gateways on one stream: the older route wins.
+/// - A TCPRoute becomes the stream's `upstream`. Every TCPRoute a TCP listener allows is
+///   accepted and counted in its `attachedRoutes`, but a stream forwards to one upstream:
+///   the oldest route's (also across the Gateways sharing the stream). The Gateway API
+///   resolves this conflict the same way: the oldest route wins.
 /// - The backends of the rule share one upstream, weighted as for HTTPRoutes. Invalid
 ///   backends are left out of it (their share goes to the valid ones) and reported in
 ///   `ResolvedRefs`; without a valid backend the route forwards to
@@ -1129,11 +1130,6 @@ fn translate_l4_routes(
                     }
                 }
                 None => continue,
-            };
-            let outcome = if kind == RouteKind::Tcp {
-                exclude_served_tcp(outcome, &key, listeners)
-            } else {
-                outcome
             };
             parents.push((status_parent_ref(parent), outcome));
         }
@@ -1235,39 +1231,6 @@ fn translate_l4_routes(
                 None => {}
             }
         }
-    }
-}
-
-/// Drops the attachments of a TCPRoute to listeners that already serve an older
-/// TCPRoute: a TCP listener forwards to one upstream.
-fn exclude_served_tcp(outcome: Attached, route: &RouteKey, listeners: &[Listener<'_>]) -> Attached {
-    let attachments = outcome?;
-    let mut conflict = None;
-    let kept: Vec<Attachment> = attachments
-        .into_iter()
-        .filter(|a| {
-            let listener = &listeners[a.listener];
-            let other = listener
-                .served
-                .iter()
-                .find(|(k, key, _)| *k == RouteKind::Tcp && key != route);
-            match other {
-                None => true,
-                Some((_, key, _)) => {
-                    conflict.get_or_insert_with(|| {
-                        format!(
-                            "listener {} already serves the older TCPRoute {key}",
-                            listener.spec.name
-                        )
-                    });
-                    false
-                }
-            }
-        })
-        .collect();
-    match conflict {
-        Some(message) if kept.is_empty() => Err(("NotAllowedByListeners", message)),
-        _ => Ok(kept),
     }
 }
 
@@ -2019,6 +1982,9 @@ struct Place<'s> {
     streams: Vec<&'s StreamInfo>,
     /// Listener port -> server or stream port (groups only).
     ports: Option<&'s BTreeMap<u16, u16>>,
+    /// Listener port -> server port for HTTP and HTTPS listeners only (shared group:
+    /// `[gateway] server_ports`), applied after `ports`.
+    server_ports: Option<&'s BTreeMap<u16, u16>>,
 }
 
 fn placement_servers<'s>(input: &TranslateInput<'s>, placement: &Placement) -> Option<Place<'s>> {
@@ -2038,6 +2004,7 @@ fn placement_servers<'s>(input: &TranslateInput<'s>, placement: &Placement) -> O
                     .filter(|s| group.streams.contains(&s.name))
                     .collect(),
                 ports: Some(&group.ports),
+                server_ports: None,
             })
         }
         Placement::Shared => Some(Place {
@@ -2052,6 +2019,7 @@ fn placement_servers<'s>(input: &TranslateInput<'s>, placement: &Placement) -> O
                 .filter(|s| shared_stream(options, &s.name))
                 .collect(),
             ports: None,
+            server_ports: Some(&options.server_ports),
         }),
         Placement::Unplaced(..) | Placement::Unsupported(_) => None,
     }
@@ -2209,6 +2177,11 @@ fn evaluate_listener<'a>(
     if let Some(mode) = l4 {
         return evaluate_l4_listener(input, listener, gateway, mode, port, place);
     }
+    let port = port.map(|p| {
+        place
+            .and_then(|pl| pl.server_ports?.get(&p).copied())
+            .unwrap_or(p)
+    });
 
     // Route kinds. GRPCRoutes need HTTP/2 from the client: every server the listener
     // is programmed on must set `enabled_h2`.
@@ -4538,6 +4511,7 @@ mod tests {
             generate_servers: None,
             l4_routes: false,
             streams: Vec::new(),
+            server_ports: BTreeMap::new(),
         }
     }
 
@@ -9510,6 +9484,67 @@ mod tests {
     }
 
     #[test]
+    fn server_ports_put_https_behind_a_stream_on_the_same_port() {
+        // TLS Passthrough and HTTPS on port 443: the stream `front` listens on 443 and
+        // forwards other names to the HTTPS server `gw-443`, which listens on 10443.
+        // Two Gateways share the port (one Gateway with both gets `ProtocolConflict`).
+        let mut w = l4_world()
+            .gw(gateway(
+                "ns",
+                "gw",
+                0,
+                json!([https_listener("https", Some("web.example.com"), "cert")]),
+            ))
+            .gw(gateway(
+                "ns",
+                "gw2",
+                0,
+                json!([tls_listener(
+                    "pass",
+                    443,
+                    Some("db.example.com"),
+                    "Passthrough"
+                )]),
+            ));
+        w.streams.push(stream("front", &[443], false));
+        w.servers.push(server("gw-443", &[10443], true));
+        w.options.server_ports = BTreeMap::from([(443, 10443)]);
+        w.secret("ns", "cert");
+        let mut db = tls_route("db", 1, &["db.example.com"], json!([backend("pg", 5432)]));
+        db.spec.parent_refs.as_mut().unwrap()[0].name = "gw2".into();
+        w.tls_routes.push(Arc::new(db));
+        w = w.rt(route(
+            "ns",
+            "web",
+            1,
+            json!({"parentRefs": [{"name": "gw", "sectionName": "https"}],
+                   "rules": [{"backendRefs": [backend("pg", 5432)]}]}),
+        ));
+        let d = w.run();
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "Programmed"),
+            tf("True", "Programmed")
+        );
+        assert_eq!(
+            listener_cond(&d, "gw2", "pass", "Programmed"),
+            tf("True", "Programmed")
+        );
+        assert_eq!(d.server_locations["gw-443"].len(), 1);
+        let targets = &d.stream_targets["front"];
+        assert!(targets.sni_routes.contains_key("db.example.com"));
+        assert_eq!(targets.upstream, None, "the hand-made fallback is kept");
+
+        // Without the mapping the HTTPS listener goes to the world's server on 443.
+        w.options.server_ports.clear();
+        let d = w.run();
+        assert!(
+            d.server_locations
+                .get("gw-443")
+                .is_none_or(|l| l.is_empty())
+        );
+    }
+
+    #[test]
     fn tcp_route_becomes_the_stream_upstream() {
         let mut w = l4_world().gw(gateway("ns", "gw", 0, json!([tcp_listener("db", 5432)])));
         w.tcp_routes.push(Arc::new(tcp_route(
@@ -9520,7 +9555,8 @@ mod tests {
                 {"name": "pg2", "port": 5432, "weight": 10},
             ]),
         )));
-        // A newer TCPRoute on the same listener is not accepted.
+        // A newer TCPRoute on the same listener is accepted and attached, but the stream
+        // forwards to the oldest route's backends only.
         w.tcp_routes
             .push(Arc::new(tcp_route("late", 9, json!([backend("pg", 5432)]))));
         let d = w.run();
@@ -9544,9 +9580,9 @@ mod tests {
         );
         assert_eq!(
             l4_route_cond(&d.status.tcp_routes, "late", "Accepted"),
-            tf("False", "NotAllowedByListeners")
+            tf("True", "Accepted")
         );
-        assert_eq!(listener_status(&d, "gw", "db").attached_routes, 1);
+        assert_eq!(listener_status(&d, "gw", "db").attached_routes, 2);
         assert_eq!(
             listener_status(&d, "gw", "db")
                 .supported_kinds

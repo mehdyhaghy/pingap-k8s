@@ -32,6 +32,13 @@ gateway:
     - gateway-conformance-app-backend
     - gateway-conformance-web-backend
   addresses: ["pingap-k8s-gateway.pingap-k8s.svc"]
+  # TLSRoutes and TCPRoutes (profiles GATEWAY-TLS and GATEWAY-TCP) on the seed's streams.
+  l4Routes: true
+  # Port 443 of the shared servers serves TLS Passthrough and HTTPS: the stream gw-443
+  # passes TLSRoute hostnames through and sends the rest to the HTTPS server gw-443 on
+  # 127.0.0.1:10443 (README, "TLS Passthrough and HTTPS on one port").
+  serverPorts:
+    - { port: 443, targetPort: 10443 }
   groups:
     - name: g1
       ports:
@@ -75,7 +82,7 @@ pingap:
       - name: net.ipv4.ip_unprivileged_port_start
         value: "0"
   networkPolicy:
-    extraPorts: [443, 8080, 8090]
+    extraPorts: [443, 8080, 8090, 8443, 9300, 9301, 9302, 9310, 9311, 9312, 9313, 9320, 9321]
   seed:
     enabled: true
     # One server per listener port of the conformance Gateways: 80, 8080 and 8090
@@ -88,15 +95,25 @@ pingap:
       [basic]
       grace_period = "30s"
       graceful_shutdown_timeout = "10s"
+      trusted_proxies = ["127.0.0.1"]
 
       [servers.gw-80]
       addr = "[::]:80"
       enabled_h2 = true
 
       [servers.gw-443]
-      addr = "[::]:443"
+      addr = "127.0.0.1:10443"
       global_certificates = true
       strict_sni = true
+      proxy_protocol = true
+
+      [streams.gw-443]
+      addr = "[::]:443"
+      upstream = "gw-443-https"
+      send_proxy_protocol = "v2"
+
+      [upstreams.gw-443-https]
+      addrs = ["127.0.0.1:10443"]
 
       [servers.gw-8080]
       addr = "[::]:8080"
@@ -105,3 +122,50 @@ pingap:
       [servers.gw-8090]
       addr = "[::]:8090"
       enabled_h2 = true
+
+      # Streams for the TLS and TCP listener ports of the GATEWAY-TLS and GATEWAY-TCP
+      # tests: 8443 ends TLS (Terminate), the 93xx ports forward TCP. Each needs a
+      # target until the controller sets one: "stream-reject" refuses the connection.
+      [streams.gw-tls-8443]
+      addr = "[::]:8443"
+      global_certificates = true
+      upstream = "stream-reject"
+
+      [streams.gw-tcp-9300]
+      addr = "[::]:9300"
+      upstream = "stream-reject"
+
+      [streams.gw-tcp-9301]
+      addr = "[::]:9301"
+      upstream = "stream-reject"
+
+      [streams.gw-tcp-9302]
+      addr = "[::]:9302"
+      upstream = "stream-reject"
+
+      [streams.gw-tcp-9310]
+      addr = "[::]:9310"
+      upstream = "stream-reject"
+
+      [streams.gw-tcp-9311]
+      addr = "[::]:9311"
+      upstream = "stream-reject"
+
+      [streams.gw-tcp-9312]
+      addr = "[::]:9312"
+      upstream = "stream-reject"
+
+      [streams.gw-tcp-9313]
+      addr = "[::]:9313"
+      upstream = "stream-reject"
+
+      [streams.gw-tcp-9320]
+      addr = "[::]:9320"
+      upstream = "stream-reject"
+
+      [streams.gw-tcp-9321]
+      addr = "[::]:9321"
+      upstream = "stream-reject"
+
+      [upstreams.stream-reject]
+      addrs = ["127.0.0.1:1"]

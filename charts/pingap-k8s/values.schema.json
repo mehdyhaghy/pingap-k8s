@@ -106,6 +106,18 @@
         "sessionPersistence": { "type": "boolean" },
         "l4Routes": { "type": "boolean" },
         "streams": { "$ref": "#/$defs/stringList" },
+        "serverPorts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["port", "targetPort"],
+            "properties": {
+              "port": { "$ref": "#/$defs/port" },
+              "targetPort": { "$ref": "#/$defs/port" }
+            }
+          }
+        },
         "generateServers": {
           "type": "object",
           "additionalProperties": false,

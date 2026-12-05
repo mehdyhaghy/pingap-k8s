@@ -4180,12 +4180,20 @@ async fn e2e_42_tls_and_tcp_routes() {
                 env.etcd.get(&key).await.unwrap().map(|kv| kv.value).unwrap_or_default()
             }
         };
-        let tls = stream("gw-tls").await;
+        // A stream is written once the upstream of its route exists (the endpoint writer
+        // creates it), so this can lag behind the route status.
+        let (tls, tcp) = wait_for("streams gw-tls and gw-tcp written", STATUS_WAIT, POLL, || async {
+            let (tls, tcp) = (stream("gw-tls").await, stream("gw-tcp").await);
+            if tls.contains(pass_host) && tcp.contains("upstream = \"k8s-") {
+                Ok(Some((tls, tcp)))
+            } else {
+                anyhow::bail!("gw-tls: {tls}\ngw-tcp: {tcp}")
+            }
+        })
+        .await
+        .unwrap();
         println!("[{T}] gw-tls:\n{tls}");
-        assert!(tls.contains(pass_host), "{tls}");
-        let tcp = stream("gw-tcp").await;
         println!("[{T}] gw-tcp:\n{tcp}");
-        assert!(tcp.contains("upstream = \"k8s-"), "{tcp}");
 
         let front = Front::new(&env).await.unwrap();
         let r = front

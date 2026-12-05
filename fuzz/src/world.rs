@@ -1040,6 +1040,7 @@ fn options(u: &mut Unstructured<'_>) -> Result<TranslateOptions> {
         session_persistence: u.arbitrary()?,
         l4_routes: false,
         streams: Vec::new(),
+        server_ports: BTreeMap::new(),
         generate_servers: if rarely(u, 2)? {
             Some(ServerGeneration {
                 listen: "[::]".into(),

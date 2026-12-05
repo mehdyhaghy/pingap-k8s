@@ -213,6 +213,9 @@ pub struct TranslateOptions {
     pub l4_routes: bool,
     /// The streams of the shared group; empty: every stored stream in no group.
     pub streams: Vec<String>,
+    /// Listener port -> server port for the HTTP and HTTPS listeners of the shared
+    /// group (`[gateway] server_ports`).
+    pub server_ports: BTreeMap<u16, u16>,
 }
 
 /// A consistent snapshot to translate. Lists are in no particular order; the

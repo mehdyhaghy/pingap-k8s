@@ -333,6 +333,7 @@ drain_terminating = true # every [defaults] key but resync can be set per upstre
 | `gateway.generate_servers` | off | `[gateway.generate_servers]` with `enabled`, `listen` (`[::]`), `exclude_ports`, `pingap_namespace` (the controller's namespace) and `pingap_selector` (required): [generated servers](#generated-servers) |
 | `gateway.l4_routes` | `false` | TLS and TCP listeners, TLSRoutes and TCPRoutes on Pingap streams ([TLSRoute and TCPRoute](#tlsroute-and-tcproute)). Changing it needs a controller restart |
 | `gateway.streams` | `[]` | shared Pingap streams TLS and TCP listeners may be mapped onto; empty: every stored stream not in a group. A `[[gateway.groups]]` entry takes `streams` too |
+| `gateway.serverPorts` | `[]` | `[{ port, targetPort }]`: the shared Pingap server on `targetPort` serves the HTTP and HTTPS listeners on `port` ([TLS Passthrough and HTTPS on one port](#tls-passthrough-and-https-on-one-port)); config `server_ports = ["443:10443"]` |
 
 - `<name>` is the Pingap upstream name (`[A-Za-z0-9_-]+`). `<port>` is a Service port **name** or
   **number** (the `port` field, not `targetPort`) and is required. `weight` is a positive integer,
@@ -607,8 +608,9 @@ on `tlsroutes` and `tcproutes`), the controller programs them from TLS and TCP l
 - Hostnames: a TLSRoute hostname must match the listener hostname, like for HTTPRoutes.
   `*.example.com` matches any depth of subdomain in Pingap. When two TLSRoutes want the same
   hostname, the older route wins.
-- A TCP listener serves one TCPRoute: a newer one gets `Accepted=False`
-  (`NotAllowedByListeners`).
+- A TCP listener accepts every TCPRoute it allows (all count in `attachedRoutes`), but its
+  stream forwards to the oldest route's backends only, as the Gateway API resolves such
+  conflicts.
 - The controller edits only the entries it owns: `sni_routes` entries whose upstream starts with
   `k8s-`, and `upstream` when a TCP listener uses the stream. Hand-made `sni_routes` entries
   stay and win over a route with the same hostname; a hand-made `upstream` stays as the
@@ -631,7 +633,48 @@ upstream = "k8s-stream-reject"
 Not supported: UDPRoute (Pingap has no UDP listeners), `TLSRouteModeMixed` (a Pingap stream
 either ends TLS or not), client certificate validation (`frontendValidation`) on TLS
 listeners, BackendTLSPolicy and `appProtocol` for TLSRoute and TCPRoute backends (the bytes are
-forwarded as they are), and more than one TCPRoute per listener.
+forwarded as they are).
+
+#### TLS Passthrough and HTTPS on one port
+
+Pingap cannot bind a stream and a server to the same port. To serve TLS Passthrough and HTTPS
+listeners on one port (443) through the shared servers, put a stream on the port and the HTTPS
+server on an internal port, and map the listener port to it with `server_ports`: the stream
+sends the TLSRoute hostnames on as they are (`sni_routes`) and every other connection to its
+hand-made fallback `upstream`, the HTTPS server, which ends TLS as usual.
+
+```toml
+# Pingap (restart Pingap after adding them):
+[basic]
+trusted_proxies = ["127.0.0.1"]
+
+[streams.gw-443]
+addr = "[::]:443"
+upstream = "gw-443-https"
+send_proxy_protocol = "v2"   # the HTTPS server sees the client address
+
+[upstreams.gw-443-https]
+addrs = ["127.0.0.1:10443"]
+
+[servers.gw-443]
+addr = "127.0.0.1:10443"
+global_certificates = true
+strict_sni = true
+proxy_protocol = true
+
+# Controller:
+[gateway]
+l4_routes = true
+server_ports = ["443:10443"]
+```
+
+- `server_ports` applies to HTTP and HTTPS listeners of the shared servers; TLS and TCP
+  listeners stay on the stream of their own port. In a server group, `ports` maps the
+  Service port to the server instead.
+- A hostname in `sni_routes` is passed through even when an HTTPS listener has it too: give
+  the TLS and HTTPS listeners different hostnames.
+- A Gateway with both an HTTPS and a TLS listener on the port gets `ProtocolConflict` on them;
+  put them on different Gateways.
 
 ### Session persistence
 

@@ -121,6 +121,13 @@ gateway:
   # port and TLS termination (global_certificates). Empty: every stored stream.
   # Streams the controller generates (generateServers) are always mapped onto.
   streams: []
+  # HTTP and HTTPS listener port -> port of the shared Pingap server that serves it,
+  # e.g. [{ port: 443, targetPort: 10443 }]: TLS Passthrough and HTTPS on one port.
+  # A stream on 443 sends the TLSRoute hostnames on as they are (sni_routes) and
+  # every other connection to its fallback upstream, the HTTPS server on 10443
+  # (README, "TLS Passthrough and HTTPS on one port"). TLS and TCP listeners stay
+  # on the stream of their own port.
+  serverPorts: []
   # Generate a Pingap server ("k8s-http-<port>", "k8s-https-<port>") for each
   # listener port of the shared servers that no Pingap server listens on, and
   # with l4Routes a stream ("k8s-tls-<port>", "k8s-tcp-<port>") for TLS and TCP

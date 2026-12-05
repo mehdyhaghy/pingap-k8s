@@ -201,6 +201,11 @@ pub struct GatewaySettings {
     pub l4_routes: bool,
     /// Pingap streams of the shared group; empty: every stored stream in no group.
     pub streams: Vec<String>,
+    /// Listener port -> port of the Pingap server, for the HTTP and HTTPS listeners of
+    /// the shared group. For a server reached through a stream on the listener port
+    /// (TLS Passthrough and HTTPS on one port: the stream's `upstream` forwards to the
+    /// server). TLS and TCP listeners stay on the stream of the listener port.
+    pub server_ports: BTreeMap<u16, u16>,
 }
 
 /// `[gateway.generate_servers]`: a listener port of the shared group without a Pingap
@@ -254,6 +259,7 @@ struct RawGateway {
     generate_servers: RawGenerateServers,
     l4_routes: bool,
     streams: Vec<String>,
+    server_ports: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -307,6 +313,7 @@ impl Default for RawGateway {
             generate_servers: RawGenerateServers::default(),
             l4_routes: false,
             streams: Vec::new(),
+            server_ports: Vec::new(),
         }
     }
 }
@@ -746,6 +753,8 @@ fn build_gateway(
         .map_err(|r| fail(format!("controller_name: {:?}: {r}", raw.controller_name)))?;
     let servers = check_server_names(&raw.servers).map_err(|r| fail(format!("servers: {r}")))?;
     let streams = check_server_names(&raw.streams).map_err(|r| fail(format!("streams: {r}")))?;
+    let server_ports =
+        parse_port_map(&raw.server_ports).map_err(|r| fail(format!("server_ports: {r}")))?;
     check_addresses(&raw.addresses).map_err(|r| fail(format!("addresses: {r}")))?;
     let mut groups: Vec<GatewayGroup> = Vec::with_capacity(raw.groups.len());
     for (i, group) in raw.groups.into_iter().enumerate() {
@@ -810,6 +819,7 @@ fn build_gateway(
         generate_servers,
         l4_routes: raw.l4_routes,
         streams,
+        server_ports,
     }))
 }
 
@@ -855,23 +865,7 @@ fn build_gateway_group(raw: RawGatewayGroup) -> Result<GatewayGroup, String> {
         return Err("addresses: must not be empty".into());
     }
     check_addresses(&raw.addresses).map_err(|r| format!("addresses: {r}"))?;
-    let mut ports = BTreeMap::new();
-    for entry in &raw.ports {
-        let parse = |s: &str| s.trim().parse::<u16>().ok().filter(|p| *p > 0);
-        let pair = entry
-            .split_once(':')
-            .and_then(|(l, s)| Some((parse(l)?, parse(s)?)));
-        let Some((listener, server)) = pair else {
-            return Err(format!(
-                "ports: {entry:?} must be \"<listener port>:<server port>\" (ports 1-65535)"
-            ));
-        };
-        if ports.insert(listener, server).is_some() {
-            return Err(format!(
-                "ports: listener port {listener} is mapped more than once"
-            ));
-        }
-    }
+    let ports = parse_port_map(&raw.ports).map_err(|r| format!("ports: {r}"))?;
     Ok(GatewayGroup {
         name: raw.name,
         servers,
@@ -879,6 +873,26 @@ fn build_gateway_group(raw: RawGatewayGroup) -> Result<GatewayGroup, String> {
         addresses: raw.addresses,
         ports,
     })
+}
+
+/// `["<listener port>:<server port>", ...]` -> listener port -> server port.
+fn parse_port_map(entries: &[String]) -> Result<BTreeMap<u16, u16>, String> {
+    let mut ports = BTreeMap::new();
+    for entry in entries {
+        let parse = |s: &str| s.trim().parse::<u16>().ok().filter(|p| *p > 0);
+        let pair = entry
+            .split_once(':')
+            .and_then(|(l, s)| Some((parse(l)?, parse(s)?)));
+        let Some((listener, server)) = pair else {
+            return Err(format!(
+                "{entry:?} must be \"<listener port>:<server port>\" (ports 1-65535)"
+            ));
+        };
+        if ports.insert(listener, server).is_some() {
+            return Err(format!("listener port {listener} is mapped more than once"));
+        }
+    }
+    Ok(ports)
 }
 
 /// A GatewayClass `controllerName`: `<domain>/<path>`, at most 253 characters, the
@@ -1720,6 +1734,7 @@ target = "service"
                 generate_servers: None,
                 l4_routes: false,
                 streams: vec![],
+                server_ports: BTreeMap::new(),
             })
         );
     }
@@ -2036,5 +2051,26 @@ addresses = ["192.0.2.9"]
         .unwrap_err()
         .to_string();
         assert!(err.contains("gateway.streams"), "{err}");
+    }
+
+    #[test]
+    fn gateway_server_ports() {
+        let gw = |extra: &str| {
+            Config::from_toml_str(
+                &format!("[etcd]\nurl = \"etcd://e:2379/p\"\n[gateway]\nenabled = true\n{extra}\n"),
+                "edge",
+            )
+        };
+        let g = gw("server_ports = [\"443:10443\"]")
+            .unwrap()
+            .gateway
+            .unwrap();
+        assert_eq!(g.server_ports, BTreeMap::from([(443, 10443)]));
+        for bad in ["[\"443\"]", "[\"0:1\"]", "[\"443:1\", \"443:2\"]"] {
+            let err = gw(&format!("server_ports = {bad}"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("gateway.server_ports"), "{bad}: {err}");
+        }
     }
 }

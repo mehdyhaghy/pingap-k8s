@@ -106,6 +106,7 @@ impl ControllerSettings {
                 }),
                 l4_routes: gateway.l4_routes,
                 streams: gateway.streams.clone(),
+                server_ports: gateway.server_ports.clone(),
             },
         })
     }
@@ -126,6 +127,7 @@ impl PartialEq for ControllerSettings {
             && a.generate_servers == b.generate_servers
             && a.l4_routes == b.l4_routes
             && a.streams == b.streams
+            && a.server_ports == b.server_ports
     }
 }
 
@@ -1245,6 +1247,7 @@ mod tests {
                 generate_servers: None,
                 l4_routes: false,
                 streams: vec![],
+                server_ports: Default::default(),
             },
         }
     }
