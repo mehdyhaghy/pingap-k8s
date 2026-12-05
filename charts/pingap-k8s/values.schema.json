@@ -375,6 +375,15 @@
             "existingSecret": { "type": "string" }
           }
         },
+        "health": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "$ref": "#/$defs/port" },
+            "path": { "type": "string", "pattern": "^/[^\\s\"\\\\]*$" }
+          }
+        },
         "networkPolicy": {
           "type": "object",
           "additionalProperties": false,

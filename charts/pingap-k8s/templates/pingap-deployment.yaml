@@ -6,6 +6,8 @@ etcd and hot-reloading it (--conf etcd://... --autoreload).
 {{- $p := .Values.pingap }}
 {{- $etcdSecret := include "pingap-k8s.pingap.etcdSecret" . }}
 {{- $image := printf "%s:%s" $p.image.repository $p.image.tag }}
+{{- /* Checks pingap.health.port also when the seed is off. */}}
+{{- $_ := include "pingap-k8s.pingap.healthServer" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -106,6 +108,11 @@ spec:
             - name: admin
               containerPort: {{ $p.admin.port }}
               protocol: TCP
+            {{- if $p.health.enabled }}
+            - name: health
+              containerPort: {{ $p.health.port }}
+              protocol: TCP
+            {{- end }}
           {{- if $p.preStopSleepSeconds }}
           # Keep serving while the Service endpoints, kube-proxy and load
           # balancers stop sending to this pod; SIGTERM comes after the sleep.
@@ -114,11 +121,17 @@ spec:
               sleep:
                 seconds: {{ $p.preStopSleepSeconds }}
           {{- end }}
-          # Pingap has no built-in health endpoint without extra config, so
-          # readiness is the proxy listener accepting connections.
           readinessProbe:
+            {{- if $p.health.enabled }}
+            # The seeded health plugin: 503 from SIGTERM on, while Pingap drains.
+            httpGet:
+              path: {{ $p.health.path }}
+              port: health
+            {{- else }}
+            # Without pingap.health, the proxy listener accepting connections.
             tcpSocket:
               port: http
+            {{- end }}
             periodSeconds: 5
             failureThreshold: 2
           livenessProbe:

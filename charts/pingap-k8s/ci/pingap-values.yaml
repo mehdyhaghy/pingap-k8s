@@ -5,6 +5,26 @@ etcd:
 pingap:
   deploy: true
   etcdTlsSecret: pingap-etcd
+  # Drain in Pingap instead of preStop: readiness turns 503 at SIGTERM.
+  health:
+    enabled: true
+  preStopSleepSeconds: 0
+  seed:
+    config: |
+      [basic]
+      grace_period = "30s"
+      graceful_shutdown_timeout = "10s"
+      shutdown_drain_delay = "15s"
+
+      [servers.quickstart]
+      addr = "[::]:8080"
+      locations = ["quickstart"]
+
+      [locations.quickstart]
+      upstream = "quickstart"
+
+      [upstreams.quickstart]
+      addrs = ["127.0.0.1:9"]
 config:
   useSecret: true
   upstreams:

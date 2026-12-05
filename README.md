@@ -141,6 +141,7 @@ Key chart values (see [`values.yaml`](charts/pingap-k8s/values.yaml) for all of 
 | `networkPolicy.metricsFrom` | `[]` | NetworkPolicy `from` peers allowed to scrape `/metrics` (closed by default) |
 | `gateway.enabled` | `false` | [Gateway API provider](#gateway-api) |
 | `etcd.deploy` / `pingap.deploy` | `false` / `false` | bundled etcd / quickstart Pingap (below) |
+| `pingap.health.enabled` | `false` | quickstart Pingap readiness from its `health` plugin, 503 while draining ([below](#quickstart-everything-in-one-install)) |
 
 #### Bundled etcd (`etcd.deploy: true`)
 
@@ -228,6 +229,16 @@ Each response comes from the next pod (round robin). After
   nodes, a PodDisruptionBudget from 2 replicas. On deletion a 15 s `preStop` sleep, then a
   graceful shutdown (seeded `grace_period = "30s"`, `graceful_shutdown_timeout = "10s"`) within
   `terminationGracePeriodSeconds: 60`. Keep that sum below the grace period if you change them.
+- Draining in Pingap instead (`pingap.health.enabled`, opt-in): the seed adds a server
+  `pingap-k8s-readiness` on port 6190 (`pingap.health.port`), whose `health` plugin answers the
+  readiness probe (`GET /ready`): 200 while Pingap serves, 503 from SIGTERM on. Only the kubelet
+  probes it; no Service has the port and the NetworkPolicy does not open it. Pair it with
+  `pingap.preStopSleepSeconds: 0` and `shutdown_drain_delay = "15s"` in the seed `[basic]`:
+  Pingap then fails readiness at once and keeps listening for 15 s, so load balancers that check
+  the pods stop sending first. The total stays 55 s. On an existing install, add the four
+  `pingap-k8s-readiness` entries (server, location, plugin, transparent upstream; see
+  `helm template` of the seed ConfigMap) in the admin UI first, or the new pods never get
+  Ready; `shutdown_drain_delay` applies without a restart. Keep Gateway listeners off that port.
 - The admin UI (`[::]:3018`) has a `ClusterIP`-only Service. Open it with `kubectl pingap admin`
   ([kubectl plugin](#kubectl-plugin)) or by hand (user `admin`):
 
@@ -766,8 +777,10 @@ Traffic is not interrupted by any of these:
   etcd. A stopping leader resigns and revokes its lease, so a standby takes over at once and
   resyncs every upstream (with `replicaCount: 1`, after the new pod's startup).
 - **Changing the controller config**: reloaded live, see [Helm](#helm).
-- **Upgrading the quickstart Pingap**: rolling update with surge, a 15 s `preStop`, then
-  pingora's graceful shutdown. Changing Pingap `servers` or `[basic]` needs a Pingap restart.
+- **Upgrading the quickstart Pingap**: rolling update with surge, a 15 s `preStop` (or
+  Pingap's own drain with `pingap.health.enabled`, see
+  [Quickstart](#quickstart-everything-in-one-install)), then pingora's graceful shutdown.
+  Changing Pingap `servers` or most of `[basic]` needs a Pingap restart.
 - **Application rollouts**: terminating pods leave `addrs` at once and a single draining pod is
   kept until its replacement is Ready; the app pods need a
   [preStop delay](#graceful-shutdown-of-application-pods-prestop). The e2e suite checks for no

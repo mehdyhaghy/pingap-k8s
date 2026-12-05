@@ -13,6 +13,12 @@ patch times ten plus our own release number, which keeps every version valid sem
   `attempts` times. A POST or PATCH is not retried on a status. `HTTPRouteRetryCodes` is not
   claimed: the request timeout stops new retries but does not end one that runs past it with a
   504.
+- Chart: `pingap.health.enabled` (off by default) seeds a server on port 6190 whose Pingap
+  `health` plugin answers the readiness probe of the quickstart Pingap pods, and answers 503
+  from SIGTERM on. With `pingap.preStopSleepSeconds: 0` and `shutdown_drain_delay` (Pingap
+  0.17.0) in the seed `[basic]`, Pingap drains on its own: readiness fails at once while it
+  keeps listening, so load balancers that check the pods stop sending first. The port is in no
+  Service and not opened by the NetworkPolicy. The default stays the 15 s `preStop` sleep.
 - Pingap 0.17.0 is the quickstart default and the version the e2e and conformance suites run
   against. Pingap 0.17.0 runs HTTP/2 upstreams (gRPC) with up to 100 streams per connection
   instead of 1 by default.
