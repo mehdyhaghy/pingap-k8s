@@ -28,8 +28,9 @@ use crate::gateway::render::upstream_without_addrs;
 use crate::leader::{FenceKey, LeaderFence, NotLeader};
 
 /// The categories of Pingap entries, as in their keys.
-pub const CATEGORIES: [&str; 5] = [
+pub const CATEGORIES: [&str; 6] = [
     "servers",
+    "streams",
     "locations",
     "upstreams",
     "certificates",
@@ -217,6 +218,7 @@ impl GatewayWriter {
                     .to_string();
                 let map = match category {
                     "servers" => &mut stored.servers,
+                    "streams" => &mut stored.streams,
                     "locations" => &mut stored.locations,
                     "upstreams" => &mut stored.upstreams,
                     "certificates" => &mut stored.certificates,
@@ -557,6 +559,10 @@ mod tests {
         assert_eq!(
             parse_entry_key("/", "/plugins/auth.toml"),
             Some(("plugins", "auth"))
+        );
+        assert_eq!(
+            parse_entry_key("/pingap", "/pingap/streams/k8s-tls-443.toml"),
+            Some(("streams", "k8s-tls-443"))
         );
         for key in [
             "/pingap/locations/a.toml.bak",

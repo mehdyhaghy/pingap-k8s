@@ -195,6 +195,12 @@ pub struct GatewaySettings {
     /// `[gateway.generate_servers]` when enabled: Pingap servers created for listener
     /// ports of the shared group that no stored server listens on.
     pub generate_servers: Option<GenerateServers>,
+    /// TLS and TCP listeners, TLSRoutes and TCPRoutes on Pingap streams (`[streams.*]`,
+    /// Pingap 0.17.0 or later). Needs a restart (the route watches start with the
+    /// provider).
+    pub l4_routes: bool,
+    /// Pingap streams of the shared group; empty: every stored stream in no group.
+    pub streams: Vec<String>,
 }
 
 /// `[gateway.generate_servers]`: a listener port of the shared group without a Pingap
@@ -223,6 +229,8 @@ pub struct GatewayGroup {
     pub name: String,
     /// Its Pingap servers: in no other group and not in `[gateway] servers`.
     pub servers: Vec<String>,
+    /// Its Pingap streams (`l4_routes`): in no other group and not in `[gateway] streams`.
+    pub streams: Vec<String>,
     /// The addresses its servers are reached on, written to the Gateway's
     /// `status.addresses`.
     pub addresses: Vec<String>,
@@ -244,6 +252,8 @@ struct RawGateway {
     groups: Vec<RawGatewayGroup>,
     session_persistence: bool,
     generate_servers: RawGenerateServers,
+    l4_routes: bool,
+    streams: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -275,6 +285,8 @@ struct RawGatewayGroup {
     #[serde(default)]
     servers: Vec<String>,
     #[serde(default)]
+    streams: Vec<String>,
+    #[serde(default)]
     addresses: Vec<String>,
     #[serde(default)]
     ports: Vec<String>,
@@ -293,6 +305,8 @@ impl Default for RawGateway {
             groups: Vec::new(),
             session_persistence: false,
             generate_servers: RawGenerateServers::default(),
+            l4_routes: false,
+            streams: Vec::new(),
         }
     }
 }
@@ -731,6 +745,7 @@ fn build_gateway(
     validate_controller_name(&raw.controller_name)
         .map_err(|r| fail(format!("controller_name: {:?}: {r}", raw.controller_name)))?;
     let servers = check_server_names(&raw.servers).map_err(|r| fail(format!("servers: {r}")))?;
+    let streams = check_server_names(&raw.streams).map_err(|r| fail(format!("streams: {r}")))?;
     check_addresses(&raw.addresses).map_err(|r| fail(format!("addresses: {r}")))?;
     let mut groups: Vec<GatewayGroup> = Vec::with_capacity(raw.groups.len());
     for (i, group) in raw.groups.into_iter().enumerate() {
@@ -740,6 +755,13 @@ fn build_gateway(
         if let Some(server) = group.servers.iter().find(|s| taken(s)) {
             return Err(fail(format!(
                 "groups[{i}]: server {server:?} is already in gateway.servers or another group"
+            )));
+        }
+        let stream_taken =
+            |s: &String| streams.contains(s) || groups.iter().any(|g| g.streams.contains(s));
+        if let Some(stream) = group.streams.iter().find(|s| stream_taken(s)) {
+            return Err(fail(format!(
+                "groups[{i}]: stream {stream:?} is already in gateway.streams or another group"
             )));
         }
         let used = |a: &String| {
@@ -786,6 +808,8 @@ fn build_gateway(
         groups,
         session_persistence: raw.session_persistence,
         generate_servers,
+        l4_routes: raw.l4_routes,
+        streams,
     }))
 }
 
@@ -822,10 +846,11 @@ fn check_addresses(addresses: &[String]) -> Result<(), String> {
 /// caller's.
 fn build_gateway_group(raw: RawGatewayGroup) -> Result<GatewayGroup, String> {
     check_dns_label(&raw.name, false).map_err(|r| format!("name: {:?}: {r}", raw.name))?;
-    if raw.servers.is_empty() {
-        return Err("servers: must not be empty".into());
+    if raw.servers.is_empty() && raw.streams.is_empty() {
+        return Err("servers: must not be empty (or streams, for a group of streams only)".into());
     }
     let servers = check_server_names(&raw.servers).map_err(|r| format!("servers: {r}"))?;
+    let streams = check_server_names(&raw.streams).map_err(|r| format!("streams: {r}"))?;
     if raw.addresses.is_empty() {
         return Err("addresses: must not be empty".into());
     }
@@ -850,6 +875,7 @@ fn build_gateway_group(raw: RawGatewayGroup) -> Result<GatewayGroup, String> {
     Ok(GatewayGroup {
         name: raw.name,
         servers,
+        streams,
         addresses: raw.addresses,
         ports,
     })
@@ -1692,6 +1718,8 @@ target = "service"
                 groups: vec![],
                 session_persistence: false,
                 generate_servers: None,
+                l4_routes: false,
+                streams: vec![],
             })
         );
     }
@@ -1732,6 +1760,7 @@ addresses = ["shared.example.com"]
 [[gateway.groups]]
 name = "a"
 servers = ["gw-a-80", "gw-a-443"]
+streams = ["gw-a-tls"]
 addresses = ["a.example.com"]
 ports = ["80:9080", "443:9443"]
 
@@ -1748,12 +1777,14 @@ addresses = ["192.0.2.9"]
                 GatewayGroup {
                     name: "a".into(),
                     servers: vec!["gw-a-80".into(), "gw-a-443".into()],
+                    streams: vec!["gw-a-tls".into()],
                     addresses: vec!["a.example.com".into()],
                     ports: BTreeMap::from([(80, 9080), (443, 9443)]),
                 },
                 GatewayGroup {
                     name: "b".into(),
                     servers: vec!["gw-b-80".into()],
+                    streams: vec![],
                     addresses: vec!["192.0.2.9".into()],
                     ports: BTreeMap::new(),
                 },
@@ -1763,11 +1794,13 @@ addresses = ["192.0.2.9"]
 
     #[test]
     fn gateway_group_rejections() {
-        let base =
-            "[gateway]\nenabled = true\nservers = [\"s\"]\naddresses = [\"x.example.com\"]\n";
+        let base = "[gateway]\nenabled = true\nservers = [\"s\"]\nstreams = [\"t\"]\n\
+                    addresses = [\"x.example.com\"]\n";
         let group = |body: &str| format!("{base}[[gateway.groups]]\n{body}\n");
         let ok = "name = \"a\"\nservers = [\"a\"]\naddresses = [\"a.example.com\"]\n";
         assert!(cfg(&group(ok)).is_ok());
+        let streams_only = "name = \"a\"\nstreams = [\"a\"]\naddresses = [\"a.example.com\"]\n";
+        assert!(cfg(&group(streams_only)).is_ok());
         let cases = [
             (
                 "name = \"A b\"\nservers = [\"a\"]\naddresses = [\"a.example.com\"]",
@@ -1796,6 +1829,14 @@ addresses = ["192.0.2.9"]
             (
                 "name = \"a\"\nservers = [\"a\"]\naddresses = [\"x.example.com\"]",
                 "already in gateway.addresses",
+            ),
+            (
+                "name = \"a\"\nstreams = [\"t\"]\naddresses = [\"a.example.com\"]",
+                "already in gateway.streams",
+            ),
+            (
+                "name = \"a\"\nstreams = [\"a b\"]\naddresses = [\"a.example.com\"]",
+                "groups[0]: streams",
             ),
             (
                 "name = \"a\"\nservers = [\"a\"]\naddresses = [\"a.example.com\"]\nports = [\"80\"]",
@@ -1975,5 +2016,25 @@ addresses = ["192.0.2.9"]
         )
         .unwrap();
         assert!(c.gateway.unwrap().session_persistence);
+    }
+
+    #[test]
+    fn gateway_l4_routes() {
+        let c = Config::from_toml_str(
+            "[etcd]\nurl = \"etcd://e:2379/p\"\n[gateway]\nenabled = true\nl4_routes = true\n\
+             streams = [\"tls\", \"db\"]\n",
+            "edge",
+        )
+        .unwrap();
+        let g = c.gateway.unwrap();
+        assert!(g.l4_routes);
+        assert_eq!(g.streams, vec!["tls".to_string(), "db".to_string()]);
+        let err = Config::from_toml_str(
+            "[etcd]\nurl = \"etcd://e:2379/p\"\n[gateway]\nenabled = true\nstreams = [\"a b\"]\n",
+            "edge",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("gateway.streams"), "{err}");
     }
 }

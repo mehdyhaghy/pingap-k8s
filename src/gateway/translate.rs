@@ -145,11 +145,12 @@ use super::api::referencegrants::ReferenceGrant;
 use super::backendtls::{BackendTlsPolicies, PortTls, Target, referenced_config_maps};
 use super::extended;
 use super::grpc;
+use super::l4;
 use super::model::{
     BackendKind, CertificateEntry, Desired, ExternalUpstream, GATEWAY_GROUP, GatewayKey,
-    GeneratedServer, ListenerSetKey, LocationEntry, LocationOptions, ObjectKey, PluginEntry,
-    Referenced, RouteKey, RouteKind, SecretKey, ServerGeneration, ServerInfo, TranslateInput,
-    TranslateOptions, is_owned,
+    GeneratedServer, GeneratedStream, ListenerSetKey, LocationEntry, LocationOptions, ObjectKey,
+    PluginEntry, Referenced, RouteKey, RouteKind, SecretKey, ServerGeneration, ServerInfo,
+    StreamInfo, TranslateInput, TranslateOptions, is_owned,
 };
 use super::names;
 use super::tls;
@@ -163,6 +164,8 @@ pub const KIND_GATEWAY: &str = "Gateway";
 pub const KIND_LISTENER_SET: &str = "ListenerSet";
 pub const KIND_HTTP_ROUTE: &str = "HTTPRoute";
 pub const KIND_GRPC_ROUTE: &str = "GRPCRoute";
+pub const KIND_TLS_ROUTE: &str = "TLSRoute";
+pub const KIND_TCP_ROUTE: &str = "TCPRoute";
 pub const KIND_SERVICE: &str = "Service";
 pub const KIND_SECRET: &str = "Secret";
 
@@ -204,6 +207,9 @@ pub const SUPPORTED_FEATURES: [&str; 34] = [
     "ListenerSet",
     "ReferenceGrant",
 ];
+
+/// The features added by `l4_routes` (TLS and TCP listeners on Pingap streams).
+pub const L4_FEATURES: [&str; 3] = ["TCPRoute", "TLSRoute", "TLSRouteModeTerminate"];
 
 /// Service `appProtocol` values the generated (HTTP/1.1, plain text) upstreams can
 /// speak; anything else is `UnsupportedProtocol`.
@@ -249,9 +255,10 @@ pub fn referenced(input: &TranslateInput<'_>) -> Referenced {
     let keys: BTreeSet<GatewayKey> = gateways.iter().map(|g| object_key(&g.metadata)).collect();
     let sets = our_listener_sets(input, &keys);
     let set_keys: BTreeSet<ListenerSetKey> = sets.iter().map(|s| object_key(&s.metadata)).collect();
+    let l4_routes = input.options.l4_routes;
     let add_secrets =
         |secrets: &mut BTreeSet<SecretKey>, namespace: &str, listener: &GatewayListeners| {
-            if listener.protocol != "HTTPS" {
+            if !terminates_tls(listener, l4_routes) {
                 return;
             }
             let refs = listener
@@ -299,11 +306,14 @@ pub fn referenced(input: &TranslateInput<'_>) -> Referenced {
             add_secrets(&mut out.secrets, &namespace, &gateway_listener(listener));
         }
     }
-    let converted: Vec<HttpRoute> = input
+    let mut converted: Vec<HttpRoute> = input
         .grpc_routes
         .iter()
         .map(|r| grpc::to_http_route(r).route)
         .collect();
+    if l4_routes {
+        converted.extend(l4_http_routes(input).into_iter().map(|(_, r)| r));
+    }
     for route in input.routes.iter().map(Arc::as_ref).chain(&converted) {
         let namespace = route.metadata.namespace.clone().unwrap_or_default();
         let ours = parent_refs(route)
@@ -350,11 +360,11 @@ pub fn referenced(input: &TranslateInput<'_>) -> Referenced {
 /// Everything the Gateways and routes of our classes want stored, their statuses and
 /// what they refer to.
 pub fn translate(input: &TranslateInput<'_>) -> Desired {
-    // Stored generated servers that are no longer wanted take no listener; wanted ones
-    // that are not stored yet are planned like stored ones, and not live.
-    let wanted = match &input.options.generate_servers {
-        Some(generation) => wanted_servers(input, generation),
-        None => BTreeMap::new(),
+    // Stored generated servers and streams that are no longer wanted take no listener;
+    // wanted ones that are not stored yet are planned like stored ones, and not live.
+    let (wanted, wanted_streams) = match &input.options.generate_servers {
+        Some(generation) => wanted_listeners(input, generation),
+        None => (BTreeMap::new(), BTreeMap::new()),
     };
     let mut servers: Vec<ServerInfo> = input
         .servers
@@ -373,36 +383,73 @@ pub fn translate(input: &TranslateInput<'_>) -> Desired {
             });
         }
     }
+    let mut streams: Vec<StreamInfo> = input
+        .streams
+        .iter()
+        .filter(|s| !is_owned(&s.name) || wanted_streams.contains_key(&s.name))
+        .cloned()
+        .collect();
+    for (name, stream) in &wanted_streams {
+        if !streams.iter().any(|s| &s.name == name) {
+            streams.push(StreamInfo {
+                name: name.clone(),
+                ports: BTreeSet::from([stream.port]),
+                terminate: stream.terminate,
+                live: false,
+            });
+        }
+    }
     let input = TranslateInput {
         servers: &servers,
+        streams: &streams,
         ..*input
     };
     let mut desired = translate_on(&input);
     desired.servers = wanted;
+    desired.streams = wanted_streams;
     desired
 }
 
-/// The servers to generate: one per port of a listener of the shared group (Gateway
-/// or accepted ListenerSet, HTTP or HTTPS) that no hand-made server listens on, in any
-/// group and with either TLS setting, and that is not excluded. When listeners want a
-/// port both with and without TLS, the oldest Gateway's listener decides.
-fn wanted_servers(
+/// What a listener port of the shared group wants generated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortUse {
+    Server { tls: bool },
+    Stream { terminate: bool, tcp: bool },
+}
+
+/// The servers and streams to generate: one per port of a listener of the shared group
+/// (Gateway or accepted ListenerSet; HTTP or HTTPS for a server, with `l4_routes` TLS or
+/// TCP for a stream) that no hand-made server or stream listens on, in any group and
+/// whatever its kind, and that is not excluded. When listeners want different kinds on
+/// one port, the oldest Gateway's listener decides.
+#[allow(clippy::type_complexity)]
+fn wanted_listeners(
     input: &TranslateInput<'_>,
     generation: &ServerGeneration,
-) -> BTreeMap<String, GeneratedServer> {
+) -> (
+    BTreeMap<String, GeneratedServer>,
+    BTreeMap<String, GeneratedStream>,
+) {
     let options = input.options;
     let taken: BTreeSet<u16> = input
         .servers
         .iter()
         .filter(|s| !is_owned(&s.name))
         .flat_map(|s| s.ports.iter().copied())
+        .chain(
+            input
+                .streams
+                .iter()
+                .filter(|s| !is_owned(&s.name))
+                .flat_map(|s| s.ports.iter().copied()),
+        )
         .collect();
     let mut gateways = our_gateways(input);
     gateways.sort_by_cached_key(|g| age_key(&g.metadata));
     let assigned = assign_groups(options, &gateways);
     let keys: BTreeSet<GatewayKey> = gateways.iter().map(|g| object_key(&g.metadata)).collect();
     let sets = our_listener_sets(input, &keys);
-    let mut ports: BTreeMap<u16, bool> = BTreeMap::new();
+    let mut ports: BTreeMap<u16, PortUse> = BTreeMap::new();
     for (gateway, assigned) in gateways.iter().zip(&assigned) {
         if assigned.placement != Placement::Shared {
             continue;
@@ -418,9 +465,17 @@ fn wanted_servers(
             .flat_map(|s| s.spec.listeners.iter().map(gateway_listener))
             .collect();
         for spec in gateway.spec.listeners.iter().chain(&from_sets) {
-            let tls = match spec.protocol.as_str() {
-                "HTTPS" => true,
-                "HTTP" => false,
+            let wants = match (spec.protocol.as_str(), options.l4_routes) {
+                ("HTTPS", _) => PortUse::Server { tls: true },
+                ("HTTP", _) => PortUse::Server { tls: false },
+                ("TLS", true) => PortUse::Stream {
+                    terminate: !is_passthrough(spec),
+                    tcp: false,
+                },
+                ("TCP", true) => PortUse::Stream {
+                    terminate: false,
+                    tcp: true,
+                },
                 _ => continue,
             };
             let Ok(port) = u16::try_from(spec.port) else {
@@ -429,21 +484,62 @@ fn wanted_servers(
             if port == 0 || taken.contains(&port) || generation.exclude_ports.contains(&port) {
                 continue;
             }
-            ports.entry(port).or_insert(tls);
+            ports.entry(port).or_insert(wants);
         }
     }
-    ports
-        .into_iter()
-        .map(|(port, tls)| {
-            (
-                names::generated_server_name(port, tls),
-                GeneratedServer {
-                    port,
-                    tls,
-                    listen: generation.listen.clone(),
-                },
-            )
-        })
+    let mut servers = BTreeMap::new();
+    let mut streams = BTreeMap::new();
+    for (port, wants) in ports {
+        match wants {
+            PortUse::Server { tls } => {
+                servers.insert(
+                    names::generated_server_name(port, tls),
+                    GeneratedServer {
+                        port,
+                        tls,
+                        listen: generation.listen.clone(),
+                    },
+                );
+            }
+            PortUse::Stream { terminate, tcp } => {
+                streams.insert(
+                    names::generated_stream_name(port, tcp),
+                    GeneratedStream {
+                        port,
+                        terminate,
+                        tcp,
+                        listen: generation.listen.clone(),
+                    },
+                );
+            }
+        }
+    }
+    (servers, streams)
+}
+
+/// A TLS listener in `Passthrough` mode (the default mode is `Terminate`).
+fn is_passthrough(spec: &GatewayListeners) -> bool {
+    spec.tls.as_ref().and_then(|t| t.mode.as_ref()) == Some(&GatewayListenersTlsMode::Passthrough)
+}
+
+/// A listener whose `certificateRefs` Pingap serves: HTTPS, and with `l4_routes` TLS in
+/// `Terminate` mode.
+fn terminates_tls(spec: &GatewayListeners, l4_routes: bool) -> bool {
+    spec.protocol == "HTTPS" || (l4_routes && spec.protocol == "TLS" && !is_passthrough(spec))
+}
+
+/// The TLSRoutes and TCPRoutes as HTTPRoutes ([`l4`]), with their kind.
+fn l4_http_routes(input: &TranslateInput<'_>) -> Vec<(RouteKind, HttpRoute)> {
+    input
+        .tls_routes
+        .iter()
+        .map(|r| (RouteKind::Tls, l4::tls_to_http_route(r)))
+        .chain(
+            input
+                .tcp_routes
+                .iter()
+                .map(|r| (RouteKind::Tcp, l4::tcp_to_http_route(r))),
+        )
         .collect()
 }
 
@@ -461,7 +557,10 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
             continue;
         }
         let name = class.metadata.name.clone().unwrap_or_default();
-        desired.status.classes.insert(name, class_status(class));
+        desired
+            .status
+            .classes
+            .insert(name, class_status(class, options.l4_routes));
     }
 
     // ---- Gateways, their server groups, listeners and ListenerSets ----
@@ -746,8 +845,9 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
             });
         }
         let statuses = match kind {
-            RouteKind::Http => &mut desired.status.routes,
             RouteKind::Grpc => &mut desired.status.grpc_routes,
+            // Only HTTPRoutes and GRPCRoutes come here.
+            RouteKind::Http | RouteKind::Tls | RouteKind::Tcp => &mut desired.status.routes,
         };
         statuses.insert(
             key.clone(),
@@ -866,6 +966,19 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
         desired.server_locations.insert(server, names);
     }
 
+    // ---- TLSRoutes and TCPRoutes: stream targets ----
+    if options.l4_routes {
+        translate_l4_routes(
+            input,
+            &gateway_index,
+            &gateway_listeners,
+            &set_index,
+            &set_states,
+            &mut listeners,
+            &mut desired,
+        );
+    }
+
     // ---- Gateway and listener statuses, certificates ----
     // One certificate per (Secret, listener hostname): listeners with different
     // hostnames get different certificates even from one Secret, so Pingap's
@@ -940,6 +1053,429 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
     }
     desired.status.policies = policies.statuses(&policy_uses, &options.controller_name);
     desired
+}
+
+/// TLSRoutes and TCPRoutes, oldest first: their statuses, and the targets of the
+/// streams their listeners are programmed on ([`Desired::stream_targets`]).
+///
+/// - A TLSRoute hostname (intersected with the listener hostname) becomes an
+///   `sni_routes` entry to the route's upstream. On a hostname two routes share, the
+///   older route wins.
+/// - A TCPRoute becomes the stream's `upstream`. A listener serves one TCPRoute: a newer
+///   one is not accepted there (`NotAllowedByListeners`). Two TCP listeners of different
+///   Gateways on one stream: the older route wins.
+/// - The backends of the rule share one upstream, weighted as for HTTPRoutes. Invalid
+///   backends are left out of it (their share goes to the valid ones) and reported in
+///   `ResolvedRefs`; without a valid backend the route forwards to
+///   [`names::REJECT_UPSTREAM`], which refuses connections.
+#[allow(clippy::too_many_arguments)]
+fn translate_l4_routes(
+    input: &TranslateInput<'_>,
+    gateway_index: &BTreeMap<GatewayKey, usize>,
+    gateway_listeners: &[Vec<usize>],
+    set_index: &BTreeMap<ListenerSetKey, usize>,
+    set_states: &[SetState],
+    listeners: &mut [Listener<'_>],
+    desired: &mut Desired,
+) {
+    let options = input.options;
+    // Every stream a TLS or TCP listener is programmed on gets targets, even without a
+    // route: Pingap needs one in every stream.
+    for listener in listeners.iter() {
+        let Some(mode) = listener.l4 else { continue };
+        if !listener.programmed() {
+            continue;
+        }
+        for stream in &listener.servers {
+            let targets = desired.stream_targets.entry(stream.clone()).or_default();
+            targets.tcp |= mode == L4Mode::Tcp;
+        }
+    }
+    let mut routes = l4_http_routes(input);
+    routes.sort_by_cached_key(|(kind, r)| (age_key(&r.metadata), *kind));
+    for (kind, route) in &routes {
+        let kind = *kind;
+        let key = object_key(&route.metadata);
+        let generation = route.metadata.generation;
+        let hostnames = route_hostnames(route);
+        let mut parents: Vec<(HttpRouteStatusParentsParentRef, Attached)> = Vec::new();
+        for parent in parent_refs(route) {
+            let outcome = match parent_target(parent, &key.namespace) {
+                Some(ParentTarget::Gateway(gw_key)) => {
+                    let Some(&gi) = gateway_index.get(&gw_key) else {
+                        continue;
+                    };
+                    attach(
+                        input,
+                        route,
+                        kind,
+                        parent,
+                        &gateway_listeners[gi],
+                        listeners,
+                    )
+                }
+                Some(ParentTarget::ListenerSet(set_key)) => {
+                    let Some(&si) = set_index.get(&set_key) else {
+                        continue;
+                    };
+                    match &set_states[si] {
+                        SetState::Evaluated { indices, valid } if *valid > 0 => {
+                            attach(input, route, kind, parent, indices, listeners)
+                        }
+                        _ => Err((
+                            "NotAllowedByListeners",
+                            format!("ListenerSet {set_key} is not accepted by its Gateway"),
+                        )),
+                    }
+                }
+                None => continue,
+            };
+            let outcome = if kind == RouteKind::Tcp {
+                exclude_served_tcp(outcome, &key, listeners)
+            } else {
+                outcome
+            };
+            parents.push((status_parent_ref(parent), outcome));
+        }
+        if parents.is_empty() {
+            continue;
+        }
+
+        let rule = route.spec.rules.iter().flatten().next();
+        let backends = resolve_l4_backends(input, kind, &key, rule);
+        let mut status_parents = Vec::new();
+        for (parent_ref, outcome) in &parents {
+            let accepted = match outcome {
+                Err((reason, message)) => cond("Accepted", false, reason, message, generation),
+                Ok(_) => cond(
+                    "Accepted",
+                    true,
+                    "Accepted",
+                    "Route is accepted",
+                    generation,
+                ),
+            };
+            let resolved = match backends.issues.first() {
+                None => cond(
+                    "ResolvedRefs",
+                    true,
+                    "ResolvedRefs",
+                    "All references are resolved",
+                    generation,
+                ),
+                Some((reason, _)) => cond(
+                    "ResolvedRefs",
+                    false,
+                    reason,
+                    &dedup(backends.issues.iter().map(|(_, m)| m.clone())).join("; "),
+                    generation,
+                ),
+            };
+            status_parents.push(HttpRouteStatusParents {
+                conditions: vec![accepted, resolved],
+                controller_name: options.controller_name.clone(),
+                parent_ref: parent_ref.clone(),
+            });
+        }
+        let statuses = if kind == RouteKind::Tls {
+            &mut desired.status.tls_routes
+        } else {
+            &mut desired.status.tcp_routes
+        };
+        statuses.insert(
+            key.clone(),
+            HttpRouteStatus {
+                parents: status_parents,
+            },
+        );
+
+        let upstream = backends
+            .upstream
+            .as_ref()
+            .map_or(names::REJECT_UPSTREAM, |(name, _)| name.as_str());
+        let mut used = false;
+        for (_, outcome) in &parents {
+            let Ok(attachments) = outcome else { continue };
+            for attachment in attachments {
+                let listener = &mut listeners[attachment.listener];
+                let hosts = intersect_hostnames(listener.hostname.as_deref(), &hostnames);
+                listener.attached.insert((kind, key.clone()));
+                listener.served.push((kind, key.clone(), hosts.clone()));
+                if !listener.programmed() {
+                    continue;
+                }
+                for stream in &listener.servers {
+                    let targets = desired.stream_targets.entry(stream.clone()).or_default();
+                    if kind == RouteKind::Tcp {
+                        if targets.upstream.is_none() {
+                            targets.upstream = Some(upstream.to_string());
+                            used = true;
+                        }
+                        continue;
+                    }
+                    for host in hosts.iter().flatten() {
+                        if !targets.sni_routes.contains_key(host) {
+                            targets
+                                .sni_routes
+                                .insert(host.clone(), upstream.to_string());
+                            used = true;
+                        }
+                    }
+                }
+            }
+        }
+        if used {
+            match &backends.upstream {
+                Some((name, UpstreamKind::Generated(config))) => {
+                    desired.upstreams.insert(name.clone(), config.clone());
+                }
+                Some((name, UpstreamKind::External(external))) => {
+                    desired.external.insert(name.clone(), external.clone());
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Drops the attachments of a TCPRoute to listeners that already serve an older
+/// TCPRoute: a TCP listener forwards to one upstream.
+fn exclude_served_tcp(outcome: Attached, route: &RouteKey, listeners: &[Listener<'_>]) -> Attached {
+    let attachments = outcome?;
+    let mut conflict = None;
+    let kept: Vec<Attachment> = attachments
+        .into_iter()
+        .filter(|a| {
+            let listener = &listeners[a.listener];
+            let other = listener
+                .served
+                .iter()
+                .find(|(k, key, _)| *k == RouteKind::Tcp && key != route);
+            match other {
+                None => true,
+                Some((_, key, _)) => {
+                    conflict.get_or_insert_with(|| {
+                        format!(
+                            "listener {} already serves the older TCPRoute {key}",
+                            listener.spec.name
+                        )
+                    });
+                    false
+                }
+            }
+        })
+        .collect();
+    match conflict {
+        Some(message) if kept.is_empty() => Err(("NotAllowedByListeners", message)),
+        _ => Ok(kept),
+    }
+}
+
+/// The backends of a TLSRoute or TCPRoute rule.
+#[derive(Default)]
+struct L4Backends {
+    upstream: Option<(String, UpstreamKind)>,
+    issues: Vec<(&'static str, String)>,
+}
+
+/// Resolves the backendRefs of the rule of a TLSRoute or TCPRoute into one upstream:
+/// the Service port, a weighted set of Service ports, or one `ExternalName` Service
+/// (with `external_name`). Bytes are forwarded as they are, so the `appProtocol` of a
+/// port is not checked and BackendTLSPolicies do not apply. Invalid backends and those
+/// with weight 0 are left out.
+fn resolve_l4_backends(
+    input: &TranslateInput<'_>,
+    route_kind: RouteKind,
+    route: &RouteKey,
+    rule: Option<&HttpRouteRules>,
+) -> L4Backends {
+    let options = input.options;
+    let mut out = L4Backends::default();
+    // (Service key, port, weight, external host).
+    let mut valid: Vec<(ServiceKey, i32, u32, Option<String>)> = Vec::new();
+    for b in rule
+        .and_then(|r| r.backend_refs.as_deref())
+        .unwrap_or_default()
+    {
+        let weight = u32::try_from(b.weight.unwrap_or(1)).unwrap_or(0);
+        let group = b.group.as_deref().unwrap_or("");
+        let kind = b.kind.as_deref().unwrap_or(KIND_SERVICE);
+        let namespace = b
+            .namespace
+            .clone()
+            .unwrap_or_else(|| route.namespace.clone());
+        let key = ServiceKey {
+            namespace: namespace.clone(),
+            name: b.name.clone(),
+        };
+        let checked: Result<(i32, Option<String>), (&'static str, String)> = (|| {
+            if !group.is_empty() || kind != KIND_SERVICE {
+                let shown = if group.is_empty() {
+                    kind.to_string()
+                } else {
+                    format!("{group}/{kind}")
+                };
+                return Err((
+                    "InvalidKind",
+                    format!("backend {} has the unsupported kind {shown}", b.name),
+                ));
+            }
+            if namespace != route.namespace
+                && !granted(
+                    input.grants,
+                    &route.namespace,
+                    route_kind.as_str(),
+                    &namespace,
+                    KIND_SERVICE,
+                    &b.name,
+                )
+            {
+                return Err((
+                    "RefNotPermitted",
+                    format!("no ReferenceGrant allows a reference to Service {key}"),
+                ));
+            }
+            let Some(port) = b.port else {
+                return Err((
+                    "BackendNotFound",
+                    format!("backend Service {key} has no port"),
+                ));
+            };
+            let Some(service) = input.services.get(&key) else {
+                return Err(("BackendNotFound", format!("Service {key} does not exist")));
+            };
+            let spec = service.spec.as_ref();
+            if spec.and_then(|s| s.type_.as_deref()) == Some("ExternalName") {
+                if !options.external_name {
+                    return Err((
+                        "InvalidKind",
+                        format!("Service {key} is of type ExternalName, which is not enabled"),
+                    ));
+                }
+                let host = spec
+                    .and_then(|s| s.external_name.as_deref())
+                    .map(|h| h.trim().trim_end_matches('.'))
+                    .filter(|h| !h.is_empty());
+                let Some(host) = host else {
+                    return Err((
+                        "BackendNotFound",
+                        format!("ExternalName Service {key} has no externalName"),
+                    ));
+                };
+                if !(1..=65535).contains(&port) {
+                    return Err((
+                        "BackendNotFound",
+                        format!("port {port} of Service {key} is not valid"),
+                    ));
+                }
+                return Ok((port, Some(host.to_string())));
+            }
+            if service_port(service, port).is_none() {
+                return Err((
+                    "BackendNotFound",
+                    format!("Service {key} has no port {port}"),
+                ));
+            }
+            Ok((port, None))
+        })();
+        match checked {
+            Ok((port, host)) => valid.push((key, port, weight, host)),
+            Err(problem) => out.issues.push(problem),
+        }
+    }
+    valid.retain(|v| v.2 > 0);
+    // An ExternalName backend is a single address: it cannot share a weighted set.
+    if valid.len() > 1 && valid.iter().any(|v| v.3.is_some()) {
+        for v in valid.iter().filter(|v| v.3.is_some()) {
+            out.issues.push((
+                "InvalidKind",
+                format!(
+                    "ExternalName Service {} can only be the single backend of a rule",
+                    v.0
+                ),
+            ));
+        }
+        valid.retain(|v| v.3.is_none());
+    }
+    let health_check = options.health_check.as_deref();
+    if let [(key, port, _, Some(host))] = valid.as_slice() {
+        let name = names::upstream_name(
+            &key.namespace,
+            &key.name,
+            &PortRef::Number(*port),
+            BackendKind::External,
+            health_check,
+        );
+        let addr = if host.parse::<Ipv6Addr>().is_ok() {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        out.upstream = Some((
+            name,
+            UpstreamKind::External(ExternalUpstream {
+                service: key.clone(),
+                addr,
+                health_check: health_check.map(String::from),
+                h2c: false,
+                tls: None,
+                algo: None,
+            }),
+        ));
+        return out;
+    }
+    let kind = match options.upstream_defaults.target {
+        UpstreamTarget::Pods => BackendKind::Pods,
+        UpstreamTarget::Service { .. } => BackendKind::Service,
+    };
+    let mut upstream_options = options.upstream_defaults.clone();
+    let (name, services) = match valid.as_slice() {
+        [] => return out,
+        [(key, port, _, _)] => {
+            upstream_options.spread_weights = false;
+            (
+                names::upstream_name(
+                    &key.namespace,
+                    &key.name,
+                    &PortRef::Number(*port),
+                    kind,
+                    health_check,
+                ),
+                vec![ServiceRef {
+                    key: key.clone(),
+                    port: PortRef::Number(*port),
+                    weight: None,
+                }],
+            )
+        }
+        _ => {
+            upstream_options.spread_weights = true;
+            let services: Vec<ServiceRef> = valid
+                .iter()
+                .map(|(key, port, weight, _)| ServiceRef {
+                    key: key.clone(),
+                    port: PortRef::Number(*port),
+                    weight: Some(*weight),
+                })
+                .collect();
+            (
+                names::split_upstream_name(&services, kind, health_check),
+                services,
+            )
+        }
+    };
+    out.upstream = Some((
+        name,
+        UpstreamKind::Generated(UpstreamConfig {
+            services,
+            options: upstream_options,
+            health_check: health_check.map(String::from),
+            h2c: false,
+            tls: None,
+            algo: None,
+        }),
+    ));
+    out
 }
 
 /// Whether a request for the certificate name `name` goes to the listener with the
@@ -1147,7 +1683,12 @@ fn upstream_variant(
 
 // ---- classes and Gateways ----
 
-fn class_status(class: &GatewayClass) -> GatewayClassStatus {
+fn class_status(class: &GatewayClass, l4_routes: bool) -> GatewayClassStatus {
+    let mut features: Vec<&str> = SUPPORTED_FEATURES.to_vec();
+    if l4_routes {
+        features.extend(L4_FEATURES);
+        features.sort_unstable();
+    }
     let generation = class.metadata.generation;
     let accepted = if class.spec.parameters_ref.is_some() {
         cond(
@@ -1178,7 +1719,7 @@ fn class_status(class: &GatewayClass) -> GatewayClassStatus {
             ),
         ]),
         supported_features: Some(
-            SUPPORTED_FEATURES
+            features
                 .iter()
                 .map(|f| GatewayClassStatusSupportedFeatures {
                     name: f.to_string(),
@@ -1462,10 +2003,21 @@ fn shared_server(options: &TranslateOptions, name: &str) -> bool {
             .any(|g| g.servers.iter().any(|s| s == name))
 }
 
-/// The servers a placement programs listeners on.
+/// Whether a stored stream belongs to the shared group: listed in `streams` (every
+/// stream when empty) or generated, and in no group.
+fn shared_stream(options: &TranslateOptions, name: &str) -> bool {
+    (options.streams.is_empty() || options.streams.iter().any(|s| s == name) || is_owned(name))
+        && !options
+            .groups
+            .iter()
+            .any(|g| g.streams.iter().any(|s| s == name))
+}
+
+/// The servers and streams a placement programs listeners on.
 struct Place<'s> {
     servers: Vec<&'s ServerInfo>,
-    /// Listener port -> server port (groups only).
+    streams: Vec<&'s StreamInfo>,
+    /// Listener port -> server or stream port (groups only).
     ports: Option<&'s BTreeMap<u16, u16>>,
 }
 
@@ -1480,6 +2032,11 @@ fn placement_servers<'s>(input: &TranslateInput<'s>, placement: &Placement) -> O
                     .iter()
                     .filter(|s| group.servers.contains(&s.name))
                     .collect(),
+                streams: input
+                    .streams
+                    .iter()
+                    .filter(|s| group.streams.contains(&s.name))
+                    .collect(),
                 ports: Some(&group.ports),
             })
         }
@@ -1488,6 +2045,11 @@ fn placement_servers<'s>(input: &TranslateInput<'s>, placement: &Placement) -> O
                 .servers
                 .iter()
                 .filter(|s| shared_server(options, &s.name))
+                .collect(),
+            streams: input
+                .streams
+                .iter()
+                .filter(|s| shared_stream(options, &s.name))
                 .collect(),
             ports: None,
         }),
@@ -1505,17 +2067,33 @@ struct Owner {
     kind: &'static str,
 }
 
+/// What Pingap does with the connections of a TLS or TCP listener (`l4_routes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum L4Mode {
+    /// TLS terminated with the listener's certificates: a stream with
+    /// `global_certificates`, routed by SNI.
+    Terminate,
+    /// TLS forwarded as it is, routed by the SNI of the ClientHello.
+    Passthrough,
+    /// TCP forwarded as it is to the stream's `upstream`.
+    Tcp,
+}
+
 /// One listener of one of our Gateways or of one of their ListenerSets, evaluated.
 struct Listener<'a> {
     owner: Owner,
     spec: &'a GatewayListeners,
-    /// Lowercase; `None` for any host.
+    /// Lowercase; `None` for any host (always for TCP).
     hostname: Option<String>,
+    /// Pingap serves its certificates: HTTPS, or TLS in `Terminate` mode.
     tls: bool,
-    /// HTTP or HTTPS.
+    /// HTTP or HTTPS, and with `l4_routes` TLS or TCP.
     supported_protocol: bool,
+    /// TLS or TCP: programmed on Pingap streams instead of servers.
+    l4: Option<L4Mode>,
     /// The Gateway has servers, and a ListenerSet listener's ListenerSet is accepted.
     active: bool,
+    /// The Pingap servers it is programmed on, or the streams for a TLS or TCP listener.
     servers: Vec<String>,
     supported_kinds: Vec<GatewayStatusListenersSupportedKinds>,
     /// `Err((reason, message))`: not accepted.
@@ -1570,19 +2148,27 @@ fn evaluate_listener<'a>(
     spec: &'a GatewayListeners,
     place: Option<&Place<'_>>,
 ) -> Listener<'a> {
+    let l4 = match (spec.protocol.as_str(), input.options.l4_routes) {
+        ("TLS", true) if is_passthrough(spec) => Some(L4Mode::Passthrough),
+        ("TLS", true) => Some(L4Mode::Terminate),
+        ("TCP", true) => Some(L4Mode::Tcp),
+        _ => None,
+    };
+    // A TCP listener matches no hostname: Pingap sees none.
     let hostname = spec
         .hostname
         .as_deref()
-        .filter(|h| !h.is_empty())
+        .filter(|h| !h.is_empty() && l4 != Some(L4Mode::Tcp))
         .map(str::to_ascii_lowercase);
-    let tls = spec.protocol == "HTTPS";
-    let supported_protocol = tls || spec.protocol == "HTTP";
+    let tls = terminates_tls(spec, input.options.l4_routes);
+    let supported_protocol = spec.protocol == "HTTPS" || spec.protocol == "HTTP" || l4.is_some();
     let mut listener = Listener {
         owner,
         spec,
         hostname,
         tls,
         supported_protocol,
+        l4,
         active: place.is_some(),
         servers: Vec::new(),
         supported_kinds: Vec::new(),
@@ -1617,11 +2203,15 @@ fn evaluate_listener<'a>(
         return listener;
     }
 
-    // Route kinds. GRPCRoutes need HTTP/2 from the client: every server the listener
-    // is programmed on must set `enabled_h2`.
     let port = u16::try_from(spec.port)
         .ok()
         .map(|p| place.and_then(|pl| pl.ports?.get(&p).copied()).unwrap_or(p));
+    if let Some(mode) = l4 {
+        return evaluate_l4_listener(input, listener, gateway, mode, port, place);
+    }
+
+    // Route kinds. GRPCRoutes need HTTP/2 from the client: every server the listener
+    // is programmed on must set `enabled_h2`.
     let matching: Vec<&ServerInfo> = place
         .map(|pl| pl.servers.as_slice())
         .unwrap_or_default()
@@ -1703,15 +2293,113 @@ fn evaluate_listener<'a>(
     }
 
     if tls {
-        let listener_tls = spec.tls.as_ref();
-        if listener_tls.and_then(|t| t.mode.as_ref()) == Some(&GatewayListenersTlsMode::Passthrough)
-        {
+        if is_passthrough(spec) {
             listener.accepted = Err((
                 "UnsupportedValue",
-                "TLS passthrough is not supported".into(),
+                "TLS passthrough is not supported on an HTTPS listener".into(),
             ));
             return listener;
         }
+        resolve_certificates(input, &mut listener, gateway);
+    }
+    listener
+}
+
+/// A TLS or TCP listener (`l4_routes`): its route kind, and the Pingap streams on its
+/// port (`port`, mapped by the group) that terminate TLS for `Terminate`, or forward
+/// the bytes as they are for `Passthrough` and TCP.
+fn evaluate_l4_listener<'a>(
+    input: &TranslateInput<'_>,
+    mut listener: Listener<'a>,
+    gateway: &Gateway,
+    mode: L4Mode,
+    port: Option<u16>,
+    place: Option<&Place<'_>>,
+) -> Listener<'a> {
+    let spec = listener.spec;
+    let own_kind = if mode == L4Mode::Tcp {
+        KIND_TCP_ROUTE
+    } else {
+        KIND_TLS_ROUTE
+    };
+    let kinds = spec.allowed_routes.as_ref().and_then(|a| a.kinds.as_ref());
+    match kinds.filter(|k| !k.is_empty()) {
+        None => listener.supported_kinds.push(route_kind(own_kind)),
+        Some(kinds) => {
+            let mut invalid = Vec::new();
+            for kind in kinds {
+                let group = kind.group.as_deref().unwrap_or(GATEWAY_GROUP);
+                if group != GATEWAY_GROUP || kind.kind != own_kind {
+                    invalid.push(format!("{group}/{}", kind.kind));
+                } else if listener.supported_kinds.is_empty() {
+                    listener.supported_kinds.push(route_kind(own_kind));
+                }
+            }
+            if !invalid.is_empty() {
+                listener.resolved = Err((
+                    "InvalidRouteKinds",
+                    format!(
+                        "route kinds {} are not supported on protocol {}",
+                        invalid.join(", "),
+                        spec.protocol
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(host) = &listener.hostname
+        && let Err(reason) = valid_host(host)
+    {
+        listener.accepted = Err(("UnsupportedValue", format!("hostname {host:?} {reason}")));
+        return listener;
+    }
+
+    let terminate = mode == L4Mode::Terminate;
+    let matching: Vec<&StreamInfo> = place
+        .map(|pl| pl.streams.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .filter(|s| port.is_some_and(|p| s.ports.contains(&p)) && s.terminate == terminate)
+        .collect();
+    listener.servers = matching.iter().map(|s| s.name.clone()).collect();
+    listener.pending = matching
+        .iter()
+        .filter(|s| !s.live)
+        .map(|s| s.name.clone())
+        .collect();
+    if place.is_some() && listener.servers.is_empty() {
+        listener.accepted = Err((
+            "PortUnavailable",
+            format!(
+                "no Pingap stream {} listens on port {}",
+                if terminate {
+                    "that terminates TLS (global_certificates)"
+                } else {
+                    "that forwards TLS and TCP as they are (no global_certificates)"
+                },
+                port.map_or_else(|| spec.port.to_string(), |p| p.to_string())
+            ),
+        ));
+        return listener;
+    }
+    if terminate {
+        resolve_certificates(input, &mut listener, gateway);
+    }
+    listener
+}
+
+/// Checks client certificate validation (not supported) and resolves the
+/// `certificateRefs` of a listener that terminates TLS into `listener.certs`.
+fn resolve_certificates(
+    input: &TranslateInput<'_>,
+    listener: &mut Listener<'_>,
+    gateway: &Gateway,
+) {
+    let spec = listener.spec;
+    {
+        let listener_tls = spec.tls.as_ref();
         let frontend = gateway.spec.tls.as_ref().and_then(|t| t.frontend.as_ref());
         if frontend.is_some_and(|f| {
             f.default.validation.is_some()
@@ -1724,7 +2412,7 @@ fn evaluate_listener<'a>(
                 "UnsupportedValue",
                 "client certificate validation is not supported".into(),
             ));
-            return listener;
+            return;
         }
         let refs = listener_tls.and_then(|t| t.certificate_refs.as_ref());
         let mut problem: Option<(&'static str, String)> = None;
@@ -1791,7 +2479,6 @@ fn evaluate_listener<'a>(
             listener.resolved = Err(problem);
         }
     }
-    listener
 }
 
 fn route_kind(kind: &str) -> GatewayStatusListenersSupportedKinds {
@@ -2075,11 +2762,19 @@ fn listener_conditions(l: &Listener<'_>, generation: Option<i64>) -> Vec<Conditi
             "Programmed",
             false,
             "Pending",
-            &format!(
-                "Pingap server(s) {} were generated for this listener; Pingap listens on a \
-                 new server once it restarts: restart the Pingap pods",
-                l.pending.join(", ")
-            ),
+            &if l.l4.is_some() {
+                format!(
+                    "Pingap stream(s) {} were generated for this listener; Pingap listens on \
+                     a new stream once it restarts: restart the Pingap pods",
+                    l.pending.join(", ")
+                )
+            } else {
+                format!(
+                    "Pingap server(s) {} were generated for this listener; Pingap listens on \
+                     a new server once it restarts: restart the Pingap pods",
+                    l.pending.join(", ")
+                )
+            },
             generation,
         )
     } else if l.programmed() {
@@ -3589,8 +4284,8 @@ fn build_location(
     } else {
         if rule.invalid_percent > 0 {
             plugins.push(match kind {
-                RouteKind::Http => mock_500(rule.invalid_percent),
                 RouteKind::Grpc => mock_status(rule.invalid_percent, 503),
+                RouteKind::Http | RouteKind::Tls | RouteKind::Tcp => mock_500(rule.invalid_percent),
             });
         }
         if rule.invalid_percent < 100 {
@@ -3812,7 +4507,9 @@ mod tests {
     use crate::config::GatewayGroup;
     use crate::gateway::api::gateways::GatewayListenersAllowedRoutesNamespacesSelector;
     use crate::gateway::api::grpcroutes::GrpcRoute;
-    use crate::gateway::model::TranslateOptions;
+    use crate::gateway::api::tcproutes::TcpRoute;
+    use crate::gateway::api::tlsroutes::TlsRoute;
+    use crate::gateway::model::{StreamTargets, TranslateOptions};
     use crate::gateway::tls::tests::{cert_pem, key_pem, tls_secret};
     use crate::types::UpstreamOptions;
 
@@ -3839,6 +4536,8 @@ mod tests {
             groups: Vec::new(),
             session_persistence: false,
             generate_servers: None,
+            l4_routes: false,
+            streams: Vec::new(),
         }
     }
 
@@ -3958,6 +4657,8 @@ mod tests {
         gateways: Vec<Arc<Gateway>>,
         routes: Vec<Arc<HttpRoute>>,
         grpc_routes: Vec<Arc<GrpcRoute>>,
+        tls_routes: Vec<Arc<TlsRoute>>,
+        tcp_routes: Vec<Arc<TcpRoute>>,
         listener_sets: Vec<Arc<ListenerSet>>,
         grants: Vec<Arc<ReferenceGrant>>,
         namespaces: BTreeMap<String, Arc<Namespace>>,
@@ -3966,6 +4667,7 @@ mod tests {
         policies: Vec<Arc<BackendTlsPolicy>>,
         config_maps: BTreeMap<ObjectKey, Arc<ConfigMap>>,
         servers: Vec<ServerInfo>,
+        streams: Vec<StreamInfo>,
         plugins: BTreeSet<String>,
         options: TranslateOptions,
     }
@@ -3982,6 +4684,8 @@ mod tests {
                 gateways: Vec::new(),
                 routes: Vec::new(),
                 grpc_routes: Vec::new(),
+                tls_routes: Vec::new(),
+                tcp_routes: Vec::new(),
                 listener_sets: Vec::new(),
                 grants: Vec::new(),
                 namespaces: BTreeMap::new(),
@@ -3993,6 +4697,7 @@ mod tests {
                     server("http", &[80, 8080], false),
                     server("https", &[443], true),
                 ],
+                streams: Vec::new(),
                 plugins: BTreeSet::new(),
                 options: opts(),
             };
@@ -4056,6 +4761,8 @@ mod tests {
                 gateways: &self.gateways,
                 routes: &self.routes,
                 grpc_routes: &self.grpc_routes,
+                tls_routes: &self.tls_routes,
+                tcp_routes: &self.tcp_routes,
                 listener_sets: &self.listener_sets,
                 grants: &self.grants,
                 namespaces: &self.namespaces,
@@ -4064,6 +4771,7 @@ mod tests {
                 policies: &self.policies,
                 config_maps: &self.config_maps,
                 servers: &self.servers,
+                streams: &self.streams,
                 plugins: &self.plugins,
                 options: &self.options,
             }
@@ -4077,6 +4785,8 @@ mod tests {
                 gateways: self.gateways.clone(),
                 routes: self.routes.clone(),
                 grpc_routes: self.grpc_routes.clone(),
+                tls_routes: self.tls_routes.clone(),
+                tcp_routes: self.tcp_routes.clone(),
                 listener_sets: self.listener_sets.clone(),
                 grants: self.grants.clone(),
                 namespaces: self.namespaces.clone(),
@@ -4085,6 +4795,7 @@ mod tests {
                 policies: self.policies.clone(),
                 config_maps: self.config_maps.clone(),
                 servers: self.servers.clone(),
+                streams: self.streams.clone(),
                 plugins: self.plugins.clone(),
                 options: self.options.clone(),
             }
@@ -6831,6 +7542,7 @@ mod tests {
         GatewayGroup {
             name: name.into(),
             servers: servers.iter().map(|s| s.to_string()).collect(),
+            streams: Vec::new(),
             addresses: vec![address.into()],
             ports: ports.iter().copied().collect(),
         }
@@ -8599,5 +9311,437 @@ mod tests {
         .unwrap());
         let d = w.run();
         assert!(d.servers.contains_key("k8s-http-9090"), "{:?}", d.servers);
+    }
+
+    // ---- TLSRoutes and TCPRoutes (l4_routes) ----
+
+    fn stream(name: &str, ports: &[u16], terminate: bool) -> StreamInfo {
+        StreamInfo {
+            name: name.into(),
+            ports: ports.iter().copied().collect(),
+            terminate,
+            live: true,
+        }
+    }
+
+    fn tls_listener(name: &str, port: i32, hostname: Option<&str>, mode: &str) -> Value {
+        let mut l = json!({"name": name, "port": port, "protocol": "TLS", "tls": {"mode": mode}});
+        if let Some(h) = hostname {
+            l["hostname"] = json!(h);
+        }
+        l
+    }
+
+    fn tcp_listener(name: &str, port: i32) -> Value {
+        json!({"name": name, "port": port, "protocol": "TCP"})
+    }
+
+    fn tls_route(name: &str, age: i64, hostnames: &[&str], backends: Value) -> TlsRoute {
+        serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TLSRoute",
+            "metadata": {"namespace": "ns", "name": name, "generation": 2,
+                         "creationTimestamp": ts(age)},
+            "spec": {"parentRefs": [{"name": "gw"}], "hostnames": hostnames,
+                     "rules": [{"backendRefs": backends}]},
+        }))
+        .unwrap()
+    }
+
+    fn tcp_route(name: &str, age: i64, backends: Value) -> TcpRoute {
+        serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"namespace": "ns", "name": name, "generation": 2,
+                         "creationTimestamp": ts(age)},
+            "spec": {"parentRefs": [{"name": "gw"}], "rules": [{"backendRefs": backends}]},
+        }))
+        .unwrap()
+    }
+
+    /// `l4_routes` on, with the streams `tls` (8443, passthrough), `tls-term` (9443,
+    /// terminating) and `db` (5432).
+    fn l4_world() -> World {
+        let mut w = World::new();
+        w.options.l4_routes = true;
+        w.streams = vec![
+            stream("tls", &[8443], false),
+            stream("tls-term", &[9443], true),
+            stream("db", &[5432], false),
+        ];
+        w.service(service("ns", "pg", &[5432]));
+        w.service(service("ns", "pg2", &[5432]));
+        w
+    }
+
+    fn l4_route_cond(
+        statuses: &BTreeMap<RouteKey, HttpRouteStatus>,
+        name: &str,
+        type_: &str,
+    ) -> (String, String) {
+        let c = condition(&statuses[&rkey("ns", name)].parents[0].conditions, type_);
+        (c.status.clone(), c.reason.clone())
+    }
+
+    fn features(d: &Desired) -> Vec<String> {
+        d.status.classes["pingap"]
+            .supported_features
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn without_l4_routes_tls_and_tcp_listeners_stay_unsupported() {
+        let mut w = World::new().gw(gateway(
+            "ns",
+            "gw",
+            0,
+            json!([
+                tls_listener("tls", 8443, None, "Passthrough"),
+                tcp_listener("db", 5432),
+                http_listener("http", 80, None),
+            ]),
+        ));
+        w.streams = vec![stream("tls", &[8443], false)];
+        w.tls_routes.push(Arc::new(tls_route(
+            "t",
+            0,
+            &["a.example.com"],
+            json!([backend("web", 80)]),
+        )));
+        let d = w.run();
+        for listener in ["tls", "db"] {
+            assert_eq!(
+                listener_cond(&d, "gw", listener, "Accepted"),
+                tf("False", "UnsupportedProtocol")
+            );
+        }
+        assert!(d.stream_targets.is_empty() && d.status.tls_routes.is_empty());
+        assert!(!features(&d).iter().any(|f| f == "TLSRoute"));
+    }
+
+    #[test]
+    fn tls_passthrough_route_becomes_sni_routes() {
+        let mut w = l4_world().gw(gateway(
+            "ns",
+            "gw",
+            0,
+            json!([tls_listener(
+                "tls",
+                8443,
+                Some("*.example.com"),
+                "Passthrough"
+            )]),
+        ));
+        w.tls_routes.push(Arc::new(tls_route(
+            "t",
+            0,
+            // `other.org` is outside the listener hostname.
+            &["a.example.com", "*.b.example.com", "other.org"],
+            json!([backend("web", 80)]),
+        )));
+        let d = w.run();
+        assert_eq!(
+            listener_cond(&d, "gw", "tls", "Programmed"),
+            tf("True", "Programmed")
+        );
+        let listener = listener_status(&d, "gw", "tls");
+        assert_eq!(listener.attached_routes, 1);
+        assert_eq!(
+            listener.supported_kinds.as_ref().unwrap()[0].kind,
+            KIND_TLS_ROUTE
+        );
+        assert_eq!(
+            l4_route_cond(&d.status.tls_routes, "t", "Accepted"),
+            tf("True", "Accepted")
+        );
+        assert_eq!(
+            l4_route_cond(&d.status.tls_routes, "t", "ResolvedRefs"),
+            tf("True", "ResolvedRefs")
+        );
+        let targets = &d.stream_targets["tls"];
+        assert!(!targets.tcp && targets.upstream.is_none());
+        let hosts: Vec<&str> = targets.sni_routes.keys().map(String::as_str).collect();
+        assert_eq!(hosts, vec!["*.b.example.com", "a.example.com"]);
+        let upstream = &targets.sni_routes["a.example.com"];
+        assert_eq!(d.upstreams[upstream].services[0].key.name, "web");
+        assert!(!d.upstreams[upstream].h2c && d.upstreams[upstream].tls.is_none());
+        // Streams other than the listener's are left alone; no location is written.
+        assert_eq!(d.stream_targets.len(), 1);
+        assert!(d.locations.is_empty());
+        let features = features(&d);
+        for f in L4_FEATURES {
+            assert!(features.iter().any(|g| g == f), "{f} in {features:?}");
+        }
+        let mut sorted = features.clone();
+        sorted.sort();
+        assert_eq!(sorted, features);
+    }
+
+    #[test]
+    fn older_tls_route_keeps_a_shared_hostname() {
+        let mut w = l4_world().gw(gateway(
+            "ns",
+            "gw",
+            0,
+            json!([tls_listener("tls", 8443, None, "Passthrough")]),
+        ));
+        w.tls_routes.push(Arc::new(tls_route(
+            "newer",
+            5,
+            &["a.example.com", "c.example.com"],
+            json!([backend("api", 80)]),
+        )));
+        w.tls_routes.push(Arc::new(tls_route(
+            "older",
+            1,
+            &["a.example.com"],
+            json!([backend("web", 80)]),
+        )));
+        let d = w.run();
+        let routes = &d.stream_targets["tls"].sni_routes;
+        let service = |host: &str| d.upstreams[&routes[host]].services[0].key.name.clone();
+        assert_eq!(service("a.example.com"), "web");
+        assert_eq!(service("c.example.com"), "api");
+        assert_eq!(listener_status(&d, "gw", "tls").attached_routes, 2);
+    }
+
+    #[test]
+    fn tcp_route_becomes_the_stream_upstream() {
+        let mut w = l4_world().gw(gateway("ns", "gw", 0, json!([tcp_listener("db", 5432)])));
+        w.tcp_routes.push(Arc::new(tcp_route(
+            "pg",
+            1,
+            json!([
+                {"name": "pg", "port": 5432, "weight": 90},
+                {"name": "pg2", "port": 5432, "weight": 10},
+            ]),
+        )));
+        // A newer TCPRoute on the same listener is not accepted.
+        w.tcp_routes
+            .push(Arc::new(tcp_route("late", 9, json!([backend("pg", 5432)]))));
+        let d = w.run();
+        let targets = &d.stream_targets["db"];
+        assert!(targets.tcp && targets.sni_routes.is_empty());
+        let upstream = targets.upstream.as_ref().unwrap();
+        let config = &d.upstreams[upstream];
+        let weights: Vec<(String, Option<u32>)> = config
+            .services
+            .iter()
+            .map(|s| (s.key.name.clone(), s.weight))
+            .collect();
+        assert_eq!(
+            weights,
+            vec![("pg".into(), Some(90)), ("pg2".into(), Some(10))]
+        );
+        assert!(config.options.spread_weights);
+        assert_eq!(
+            l4_route_cond(&d.status.tcp_routes, "pg", "Accepted"),
+            tf("True", "Accepted")
+        );
+        assert_eq!(
+            l4_route_cond(&d.status.tcp_routes, "late", "Accepted"),
+            tf("False", "NotAllowedByListeners")
+        );
+        assert_eq!(listener_status(&d, "gw", "db").attached_routes, 1);
+        assert_eq!(
+            listener_status(&d, "gw", "db")
+                .supported_kinds
+                .as_ref()
+                .unwrap()[0]
+                .kind,
+            KIND_TCP_ROUTE
+        );
+    }
+
+    #[test]
+    fn tcp_listener_without_route_still_gets_targets() {
+        let w = l4_world().gw(gateway("ns", "gw", 0, json!([tcp_listener("db", 5432)])));
+        let d = w.run();
+        assert_eq!(
+            d.stream_targets["db"],
+            StreamTargets {
+                tcp: true,
+                ..StreamTargets::default()
+            }
+        );
+        assert_eq!(
+            listener_cond(&d, "gw", "db", "Programmed"),
+            tf("True", "Programmed")
+        );
+    }
+
+    #[test]
+    fn invalid_l4_backends_are_reported_and_rejected() {
+        let mut w = l4_world().gw(gateway(
+            "ns",
+            "gw",
+            0,
+            json!([tls_listener("tls", 8443, None, "Passthrough")]),
+        ));
+        w.service(service("other", "remote", &[443]));
+        w.tls_routes.push(Arc::new(tls_route(
+            "missing",
+            0,
+            &["a.example.com"],
+            json!([backend("nope", 443)]),
+        )));
+        w.tls_routes.push(Arc::new(tls_route(
+            "remote",
+            1,
+            &["b.example.com"],
+            json!([{"name": "remote", "namespace": "other", "port": 443}]),
+        )));
+        let d = w.run();
+        assert_eq!(
+            l4_route_cond(&d.status.tls_routes, "missing", "ResolvedRefs"),
+            tf("False", "BackendNotFound")
+        );
+        assert_eq!(
+            l4_route_cond(&d.status.tls_routes, "remote", "ResolvedRefs"),
+            tf("False", "RefNotPermitted")
+        );
+        let routes = &d.stream_targets["tls"].sni_routes;
+        assert_eq!(routes["a.example.com"], names::REJECT_UPSTREAM);
+        assert_eq!(routes["b.example.com"], names::REJECT_UPSTREAM);
+
+        // A ReferenceGrant from TLSRoutes allows the cross-namespace backend.
+        w.grants.push(Arc::new(grant(
+            "other",
+            KIND_TLS_ROUTE,
+            "ns",
+            KIND_SERVICE,
+            Some("remote"),
+        )));
+        let d = w.run();
+        assert_eq!(
+            l4_route_cond(&d.status.tls_routes, "remote", "ResolvedRefs"),
+            tf("True", "ResolvedRefs")
+        );
+        let upstream = &d.stream_targets["tls"].sni_routes["b.example.com"];
+        assert_eq!(d.upstreams[upstream].services[0].key.namespace, "other");
+        assert!(d.referenced.services.contains(&ServiceKey {
+            namespace: "other".into(),
+            name: "remote".into()
+        }));
+    }
+
+    #[test]
+    fn tls_terminate_needs_a_terminating_stream_and_a_certificate() {
+        let mut listener = tls_listener("term", 9443, Some("t.example.com"), "Terminate");
+        listener["tls"]["certificateRefs"] = json!([{"name": "cert"}]);
+        let mut w = l4_world().gw(gateway("ns", "gw", 0, json!([listener])));
+        w.secret("ns", "cert");
+        w.tls_routes.push(Arc::new(tls_route(
+            "t",
+            0,
+            &["t.example.com"],
+            json!([backend("web", 80)]),
+        )));
+        let d = w.run();
+        assert_eq!(
+            listener_cond(&d, "gw", "term", "Programmed"),
+            tf("True", "Programmed")
+        );
+        assert!(
+            d.stream_targets["tls-term"]
+                .sni_routes
+                .contains_key("t.example.com")
+        );
+        let certificate = d.certificates.values().next().unwrap();
+        assert_eq!(certificate.domains, vec!["t.example.com".to_string()]);
+        assert!(d.referenced.secrets.contains(&SecretKey::new("ns", "cert")));
+
+        // Only a stream that forwards TLS as it is on the port: not usable.
+        w.streams = vec![stream("tls", &[9443], false)];
+        let d = w.run();
+        assert_eq!(
+            listener_cond(&d, "gw", "term", "Accepted"),
+            tf("False", "PortUnavailable")
+        );
+        assert!(d.certificates.is_empty());
+    }
+
+    #[test]
+    fn l4_listeners_take_only_their_route_kind() {
+        let mut spec = tls_listener("tls", 8443, None, "Passthrough");
+        spec["allowedRoutes"] = json!({"kinds": [{"kind": "HTTPRoute"}]});
+        let w = l4_world()
+            .gw(gateway(
+                "ns",
+                "gw",
+                0,
+                json!([spec, tcp_listener("db", 5432)]),
+            ))
+            .rt(catch_all("r", "gw", 0, "web"));
+        let d = w.run();
+        assert_eq!(
+            listener_cond(&d, "gw", "tls", "ResolvedRefs"),
+            tf("False", "InvalidRouteKinds")
+        );
+        assert_eq!(
+            route_cond(&d, &rkey("ns", "r"), "Accepted"),
+            tf("False", "NotAllowedByListeners")
+        );
+    }
+
+    #[test]
+    fn tls_and_tcp_ports_get_generated_streams() {
+        let mut w = generating_world().gw(gateway(
+            "ns",
+            "gw",
+            0,
+            json!([
+                tls_listener("tls", 7443, None, "Passthrough"),
+                tcp_listener("db", 6432),
+                http_listener("alt", 8081, None),
+            ]),
+        ));
+        w.options.l4_routes = true;
+        w.tcp_routes
+            .push(Arc::new(tcp_route("pg", 0, json!([backend("web", 80)]))));
+        let d = w.run();
+        assert_eq!(
+            d.streams["k8s-tls-7443"],
+            GeneratedStream {
+                port: 7443,
+                terminate: false,
+                tcp: false,
+                listen: "[::]".into()
+            }
+        );
+        assert!(d.streams["k8s-tcp-6432"].tcp);
+        assert!(d.servers.contains_key("k8s-http-8081"));
+        assert!(!d.servers.contains_key("k8s-http-7443"));
+        assert_eq!(
+            listener_cond(&d, "gw", "db", "Programmed"),
+            tf("False", "Pending")
+        );
+        let message = condition(&listener_status(&d, "gw", "db").conditions, "Programmed")
+            .message
+            .clone();
+        assert!(message.contains("stream(s) k8s-tcp-6432"), "{message}");
+        assert!(d.stream_targets["k8s-tcp-6432"].upstream.is_some());
+
+        // Without l4_routes nothing is generated for them.
+        w.options.l4_routes = false;
+        let d = w.run();
+        assert!(d.streams.is_empty());
+    }
+
+    #[test]
+    fn hand_made_streams_keep_their_ports_from_generated_servers() {
+        let mut w = generating_world().gw(gateway(
+            "ns",
+            "gw",
+            0,
+            json!([http_listener("alt", 5432, None)]),
+        ));
+        w.streams = vec![stream("db", &[5432], false)];
+        let d = w.run();
+        assert!(d.servers.is_empty(), "{:?}", d.servers);
     }
 }

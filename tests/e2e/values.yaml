@@ -31,6 +31,10 @@ gateway:
   # E2E test 39: honor sessionPersistence (the test swaps in the Experimental-channel
   # HTTPRoute CRD).
   sessionPersistence: true
+  # E2E test 41: TLS and TCP listeners on the seed's streams gw-tls (8445, TLS
+  # passthrough), gw-tls-term (8446, global_certificates) and gw-tcp (8447).
+  l4Routes: true
+  streams: ["gw-tls", "gw-tls-term", "gw-tcp"]
   # E2E test 38: a listener on a port without a seed server gets a generated one; 9100
   # is opened on the Pingap Service and NetworkPolicy. Test 20 expects 9999 to stay
   # without a server (PortUnavailable).
@@ -72,7 +76,7 @@ pingap:
     existingSecret: pingap-k8s-pingap-admin-e2e
   networkPolicy:
     # The gRPC listener of e2e test 12, and the Gateway API listeners.
-    extraPorts: [8081, 8082, 8443, 8444]
+    extraPorts: [8081, 8082, 8443, 8444, 8445, 8446, 8447]
     # E2E tests 9 and 10 call the admin API from the client pod.
     adminFrom:
       - namespaceSelector:
@@ -123,6 +127,21 @@ pingap:
       global_certificates = true
       enabled_h2 = true
       strict_sni = true
+
+      # E2E test 41: Layer 4 listeners for TLSRoutes and TCPRoutes. The controller adds
+      # sni_routes and replaces upstream; "echo" is the hand-made fallback until then.
+      [streams.gw-tls]
+      addr = "[::]:8445"
+      upstream = "echo"
+
+      [streams.gw-tls-term]
+      addr = "[::]:8446"
+      global_certificates = true
+      upstream = "echo"
+
+      [streams.gw-tcp]
+      addr = "[::]:8447"
+      upstream = "echo"
 
       [locations.echo]
       upstream = "echo"

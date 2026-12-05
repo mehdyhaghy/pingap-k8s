@@ -1,4 +1,4 @@
-//! The end-to-end tests 19–32 and 34–41 of the Gateway API provider, one test function each.
+//! The end-to-end tests 19–32 and 34–42 of the Gateway API provider, one test function each.
 //! Tests 36, 37 and 40 (certificates from cert-manager) skip unless scripts/e2e-up.sh installed
 //! cert-manager (`E2E_CERT_MANAGER=1`). Test 38 restarts the Pingap pods onto a generated
 //! server; test 39 swaps in the Experimental-channel HTTPRoute CRD and restores the
@@ -59,6 +59,8 @@ const CLASSES: &str = "gatewayclasses.gateway.networking.k8s.io";
 const GRPC_ROUTES: &str = "grpcroutes.gateway.networking.k8s.io";
 const LISTENER_SETS: &str = "listenersets.gateway.networking.k8s.io";
 const BACKEND_TLS: &str = "backendtlspolicies.gateway.networking.k8s.io";
+const TLS_ROUTES: &str = "tlsroutes.gateway.networking.k8s.io";
+const TCP_ROUTES: &str = "tcproutes.gateway.networking.k8s.io";
 
 // ---------------------------------------------------------------------------------------
 // Objects: apply, get, delete
@@ -442,7 +444,14 @@ struct Front {
 }
 
 fn scheme(port: u16) -> &'static str {
-    if port == HTTPS_PORT || port == HTTPS_H2_PORT {
+    if [
+        HTTPS_PORT,
+        HTTPS_H2_PORT,
+        TLS_PASSTHROUGH_PORT,
+        TLS_TERMINATE_PORT,
+    ]
+    .contains(&port)
+    {
         "https"
     } else {
         "http"
@@ -584,6 +593,15 @@ impl Front {
     /// Subject and serial number of the certificate served for `host` (SNI), `None`
     /// without a TLS handshake.
     async fn certificate(&self, host: &str) -> anyhow::Result<Option<(String, String)>> {
+        self.certificate_on(host, HTTPS_PORT).await
+    }
+
+    /// [`Front::certificate`] on another TLS listener port.
+    async fn certificate_on(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> anyhow::Result<Option<(String, String)>> {
         let cmd = [
             "curl".to_string(),
             "-s".into(),
@@ -595,8 +613,8 @@ impl Front {
             "-w".into(),
             "%{certs}".into(),
             "--resolve".into(),
-            self.resolve(host, HTTPS_PORT),
-            format!("https://{host}:{HTTPS_PORT}/"),
+            self.resolve(host, port),
+            format!("https://{host}:{port}/"),
         ];
         let out = self
             .kubectl
@@ -4035,6 +4053,176 @@ fn by_status(sample: &[(u16, String)]) -> BTreeMap<u16, usize> {
         *out.entry(*code).or_default() += 1;
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------
+// 42. TLSRoute and TCPRoute on Pingap streams
+// ---------------------------------------------------------------------------------------
+
+/// Listener port of test 42: the seed's stream `gw-tls` (TLS forwarded as it is).
+const TLS_PASSTHROUGH_PORT: u16 = 8445;
+/// The seed's stream `gw-tls-term` (`global_certificates`: Pingap ends TLS).
+const TLS_TERMINATE_PORT: u16 = 8446;
+/// The seed's stream `gw-tcp`.
+const TCP_PORT: u16 = 8447;
+
+/// Gateway `t42` has a TLS Passthrough listener on the stream `gw-tls`, a TLS Terminate
+/// listener on `gw-tls-term` and a TCP listener on `gw-tcp`. TLSRoute `t42-pass` sends its
+/// hostname to an HTTPS backend that ends TLS itself, TLSRoute `t42-term` to the plain echo
+/// pods after Pingap ended TLS with the listener's certificate, and TCPRoute `t42` forwards
+/// the TCP port to the echo pods. The routes are accepted, the streams in etcd get the
+/// `sni_routes` and `upstream`, and traffic reaches each backend. Deleting the routes puts
+/// back the hand-made fallback of `gw-tls` and the reject upstream on `gw-tcp`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_42_tls_and_tcp_routes() {
+    const T: &str = "e2e_42";
+    let Some(env) = Env::setup("e2e_42_tls_and_tcp_routes").await else {
+        return;
+    };
+    let ns = env.app_namespace.clone();
+    let pass_host = "pass.t42.example.com";
+    let term_host = "term.t42.example.com";
+    let objs = [
+        obj("secret", &ns, "t42-backend-tls"),
+        obj("secret", &ns, "t42-tls"),
+        obj("deployment", &ns, "t42-backend"),
+        obj("service", &ns, "t42-backend"),
+        obj(GATEWAYS, &ns, "t42"),
+        obj(TLS_ROUTES, &ns, "t42-pass"),
+        obj(TLS_ROUTES, &ns, "t42-term"),
+        obj(TCP_ROUTES, &ns, "t42"),
+    ];
+    ready(&env).await;
+    with_objects(&env, &objs, async {
+        let (_, cert, key) = backend_certs(pass_host);
+        let container = json!({
+            "name": "https", "image": "registry.k8s.io/e2e-test-images/agnhost:2.66.1",
+            "args": ["netexec", "--http-port=8443", "--udp-port=-1",
+                     "--tls-cert-file=/tls/tls.crt", "--tls-private-key-file=/tls/tls.key"],
+            "ports": [{ "containerPort": 8443 }],
+            "readinessProbe": { "httpGet": { "path": "/hostname", "port": 8443, "scheme": "HTTPS" }, "periodSeconds": 1 },
+            "volumeMounts": [{ "name": "tls", "mountPath": "/tls", "readOnly": true }],
+            "resources": { "requests": { "cpu": "10m", "memory": "16Mi" } },
+        });
+        apply_tls_secret(&env, &ns, "t42-tls", term_host).await.unwrap();
+        let tls_listener = |name: &str, port: u16, host: &str, mode: &str| {
+            let mut l = json!({
+                "name": name, "port": port, "protocol": "TLS", "hostname": host,
+                "tls": { "mode": mode },
+                "allowedRoutes": { "namespaces": { "from": "Same" } },
+            });
+            if mode == "Terminate" {
+                l["tls"]["certificateRefs"] = json!([{ "name": "t42-tls" }]);
+            }
+            l
+        };
+        let l4_route = |kind: &str, name: &str, section: &str, hosts: &[&str], backend: Value| {
+            let mut r = json!({
+                "apiVersion": API_VERSION, "kind": kind,
+                "metadata": { "name": name, "namespace": ns },
+                "spec": {
+                    "parentRefs": [{ "name": "t42", "sectionName": section }],
+                    "rules": [{ "backendRefs": [backend] }],
+                },
+            });
+            if !hosts.is_empty() {
+                r["spec"]["hostnames"] = json!(hosts);
+            }
+            r
+        };
+        apply(
+            &env,
+            &list(vec![
+                json!({
+                    "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
+                    "metadata": { "name": "t42-backend-tls", "namespace": ns },
+                    "stringData": { "tls.crt": cert, "tls.key": key },
+                }),
+                deployment(&ns, "t42-backend", container, json!([{ "name": "tls", "secret": { "secretName": "t42-backend-tls" } }])),
+                service(&ns, "t42-backend", json!([{ "name": "https", "port": 443, "targetPort": 8443 }])),
+                gateway(
+                    &ns,
+                    "t42",
+                    vec![
+                        tls_listener("pass", TLS_PASSTHROUGH_PORT, pass_host, "Passthrough"),
+                        tls_listener("term", TLS_TERMINATE_PORT, term_host, "Terminate"),
+                        json!({ "name": "tcp", "port": TCP_PORT, "protocol": "TCP",
+                                "allowedRoutes": { "namespaces": { "from": "Same" } } }),
+                    ],
+                ),
+                l4_route("TLSRoute", "t42-pass", "pass", &[pass_host], json!({ "name": "t42-backend", "port": 443 })),
+                l4_route("TLSRoute", "t42-term", "term", &[term_host], backend("echo", None)),
+                l4_route("TCPRoute", "t42", "tcp", &[], backend("echo", None)),
+            ]),
+        )
+        .await
+        .unwrap();
+
+        let accepted = [("Accepted", "True", "Accepted"), ("ResolvedRefs", "True", "ResolvedRefs")];
+        wait_route_of(&env, TLS_ROUTES, &ns, "t42-pass", "t42", &accepted).await;
+        wait_route_of(&env, TLS_ROUTES, &ns, "t42-term", "t42", &accepted).await;
+        wait_route_of(&env, TCP_ROUTES, &ns, "t42", "t42", &accepted).await;
+        let gw = wait_gateway(&env, &ns, "t42", "Gateway t42 listeners programmed", |g| {
+            ["pass", "term", "tcp"].iter().all(|l| {
+                listener_cond_is(g, l, "Programmed", "True", "Programmed") && attached(g, l) == Some(1)
+            })
+        })
+        .await;
+        for l in ["pass", "term", "tcp"] {
+            let kinds = &listener(&gw, l).unwrap()["supportedKinds"];
+            println!("[{T}] listener {l}: supportedKinds {kinds}");
+        }
+
+        let stream = |name: &'static str| {
+            let env = &env;
+            async move {
+                let key = format!("{}/streams/{name}.toml", env.etcd.prefix());
+                env.etcd.get(&key).await.unwrap().map(|kv| kv.value).unwrap_or_default()
+            }
+        };
+        let tls = stream("gw-tls").await;
+        println!("[{T}] gw-tls:\n{tls}");
+        assert!(tls.contains(pass_host), "{tls}");
+        let tcp = stream("gw-tcp").await;
+        println!("[{T}] gw-tcp:\n{tcp}");
+        assert!(tcp.contains("upstream = \"k8s-"), "{tcp}");
+
+        let front = Front::new(&env).await.unwrap();
+        let r = front
+            .wait("TLS passthrough to the HTTPS backend", TLS_PASSTHROUGH_PORT, pass_host, "/hostname", &[], |r| r.status == 200)
+            .await;
+        println!("[{T}] passthrough: {}", r.short());
+        assert!(r.body.starts_with("t42-backend-"), "{}", r.short());
+        let r = front
+            .wait("TLS terminated by Pingap", TLS_TERMINATE_PORT, term_host, "/hostname", &[], |r| r.status == 200)
+            .await;
+        println!("[{T}] terminate: {}", r.short());
+        assert!(r.body.starts_with("echo-"), "{}", r.short());
+        let (subject, _) = front.certificate_on(term_host, TLS_TERMINATE_PORT).await.unwrap().unwrap();
+        println!("[{T}] terminate certificate subject: {subject}");
+        assert!(subject.contains(term_host), "{subject}");
+        let r = front
+            .wait("TCP forwarded to echo", TCP_PORT, "tcp.t42.example.com", "/hostname", &[], |r| r.status == 200)
+            .await;
+        println!("[{T}] tcp: {}", r.short());
+        assert!(r.body.starts_with("echo-"), "{}", r.short());
+
+        // Routes gone: the owned targets go, hand-made ones stay.
+        delete_all(&env, &[obj(TLS_ROUTES, &ns, "t42-pass"), obj(TCP_ROUTES, &ns, "t42")])
+            .await
+            .unwrap();
+        wait_for("owned stream targets removed", STATUS_WAIT, POLL, || async {
+            let (tls, tcp) = (stream("gw-tls").await, stream("gw-tcp").await);
+            if !tls.contains(pass_host) && tls.contains("upstream = \"echo\"") && tcp.contains("k8s-stream-reject") {
+                Ok(Some(()))
+            } else {
+                anyhow::bail!("gw-tls: {tls}\ngw-tcp: {tcp}")
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await;
 }
 
 #[cfg(test)]

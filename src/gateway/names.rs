@@ -174,6 +174,17 @@ pub fn generated_server_name(port: u16, tls: bool) -> String {
     )
 }
 
+/// The Pingap stream generated for the TLS or TCP listeners on `port`: `k8s-tls-<port>`
+/// or `k8s-tcp-<port>`.
+pub fn generated_stream_name(port: u16, tcp: bool) -> String {
+    format!("{OWNED_PREFIX}{}-{port}", if tcp { "tcp" } else { "tls" })
+}
+
+/// The upstream that refuses every connection (`127.0.0.1:1`): what a stream without a
+/// route forwards to (Pingap needs a target in every stream), and what a TLSRoute
+/// hostname without a valid backend forwards to.
+pub const REJECT_UPSTREAM: &str = "k8s-stream-reject";
+
 /// The location of one HTTPRoute match on one Pingap server and host:
 /// `k8s-<ns>-<route>-<h8>`. The hash covers the server, the host and the match as Pingap
 /// sees it (path, header and query conditions), not the rule's position, so reordering
@@ -218,6 +229,8 @@ pub fn route_location_name(
         match kind {
             RouteKind::Http => "location",
             RouteKind::Grpc => "grpc-location",
+            RouteKind::Tls => "tls-location",
+            RouteKind::Tcp => "tcp-location",
         },
         &route.namespace,
         &route.name,
