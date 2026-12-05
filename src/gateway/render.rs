@@ -908,6 +908,14 @@ mod tests {
             .remove("k8s-x")
             .unwrap();
         assert_eq!(conf.alpn.as_deref(), Some("H2"));
+        // No `max_h2_streams`: Pingap's default (100 streams per connection) applies.
+        let value: toml::Table = toml::from_str(&out).unwrap();
+        assert!(
+            !value["upstreams"]["k8s-x"]
+                .as_table()
+                .unwrap()
+                .contains_key("max_h2_streams")
+        );
     }
 
     #[test]

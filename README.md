@@ -339,6 +339,9 @@ drain_terminating = true # every [defaults] key but resync can be set per upstre
   namespace can then point the upstream at any host.**
 - HTTP/2 to the backends: an upstream gets `alpn = "H2"` (h2c) when every Service port it uses
   has the `appProtocol` `kubernetes.io/h2c` or `grpc`. An `alpn` already set is never changed.
+  Pingap 0.17.0 then sends up to 100 concurrent requests over one backend connection instead of
+  Pingora's default of 1. The controller never writes `max_h2_streams`: for a backend that needs
+  one stream per connection, set `max_h2_streams = 1` on the upstream yourself; it is kept.
 
 Command line flags: `--config <path>` (env `PINGAP_K8S_CONFIG`, default
 `/etc/pingap-k8s/config/config.toml`), `--log-format text|json` and `--check`. The log filter comes
@@ -448,7 +451,8 @@ Details and limits:
   `*` in `allowHeaders` or `exposeHeaders` drops the rule. `HTTPRouteCORS` is therefore not
   claimed as a supported feature.
 - **h2c backends**: HTTPRoute backends whose Service port has the `appProtocol`
-  `kubernetes.io/h2c` (or `grpc`) are reached over HTTP/2 cleartext.
+  `kubernetes.io/h2c` (or `grpc`) are reached over HTTP/2 cleartext, up to 100 streams per
+  connection (see [GRPCRoute](#grpcroute)).
 - **Filters on backendRefs** (RequestHeaderModifier, ResponseHeaderModifier, URLRewrite) work
   when every weighted backendRef of the rule has the same ones, e.g. a single backend: the
   backends of a rule share one Pingap location. Different filters per backend drop the rule.
@@ -468,6 +472,12 @@ Details and limits:
   matches are `Exact` only. Filters: `RequestHeaderModifier`, `ResponseHeaderModifier`.
   Weighted and cross-namespace backends (ReferenceGrant from GRPCRoute) work as for HTTPRoutes.
 - Backends are reached over HTTP/2: h2c, or TLS with ALPN `h2` under a BackendTLSPolicy.
+- **HTTP/2 streams**: with `max_h2_streams` unset, Pingap 0.17.0 sends up to 100 concurrent
+  requests over one backend connection instead of Pingora's default of 1. The controller never
+  writes it. For a backend that needs one stream per connection, add `max_h2_streams = 1` to the
+  generated `k8s-` upstream of a pod backend (admin UI or etcd); Pingap applies it on reload and
+  the controller keeps it while the upstream exists. The upstream of an `ExternalName` backend is
+  rewritten by the controller, so the setting does not stay there.
 - A listener accepts GRPCRoutes only when every Pingap server it maps to sets
   `enabled_h2 = true` (add it yourself to hand-made servers; generated servers have it).
 - An HTTPRoute and a GRPCRoute with intersecting hostnames on one listener are not mixed: the
