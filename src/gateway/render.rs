@@ -640,13 +640,13 @@ mod tests {
         proxy_set_headers: Option<Vec<String>>,
         plugins: Option<Vec<String>>,
         max_retries: Option<u8>,
-        #[serde(default, with = "humantime_serde")]
+        #[serde(default, with = "crate::duration::serde::option")]
         max_retry_window: Option<Duration>,
-        #[serde(default, with = "humantime_serde")]
+        #[serde(default, with = "crate::duration::serde::option")]
         connection_timeout: Option<Duration>,
-        #[serde(default, with = "humantime_serde")]
+        #[serde(default, with = "crate::duration::serde::option")]
         read_timeout: Option<Duration>,
-        #[serde(default, with = "humantime_serde")]
+        #[serde(default, with = "crate::duration::serde::option")]
         write_timeout: Option<Duration>,
         remark: Option<String>,
     }
@@ -1196,7 +1196,7 @@ global_certificates = true
         allow_headers: Option<String>,
         expose_headers: Option<String>,
         allow_credentials: Option<bool>,
-        #[serde(with = "humantime_serde")]
+        #[serde(with = "crate::duration::serde")]
         max_age: Duration,
         remark: String,
     }

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod duration;
 pub mod etcd;
 pub mod etcd_members;
 pub mod events;

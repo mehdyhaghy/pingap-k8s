@@ -356,7 +356,7 @@ fn parse_bool(name: &str, value: &str) -> Result<bool, EtcdError> {
 }
 
 fn parse_duration(name: &str, value: &str) -> Result<Duration, EtcdError> {
-    humantime::parse_duration(value)
+    crate::duration::parse(value)
         .map_err(|e| EtcdError::InvalidUrl(format!("{name}={value:?}: {e}")))
 }
 
@@ -364,7 +364,7 @@ fn parse_duration(name: &str, value: &str) -> Result<Duration, EtcdError> {
 ///
 /// Matches Pingap on: optional `etcd://` scheme, comma-separated hosts, the path taken
 /// verbatim with a `/` in front (no path is `/`), and the query parameters `user`,
-/// `password`, `timeout`, `connect_timeout` (humantime), `enable_history`, `tls`, `ca`,
+/// `password`, `timeout`, `connect_timeout` (durations such as `5s`), `enable_history`, `tls`, `ca`,
 /// `cert`, `key`, `server_name`. Empty values mean "unset", unknown parameters are
 /// ignored, as with Pingap's serde_qs. Stricter than Pingap (these would only fail
 /// later at connect time there): no host or an empty host entry, a query with no path

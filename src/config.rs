@@ -1,9 +1,9 @@
 //! Controller config file.
 //!
-//! The file is TOML. Unknown keys are errors. Durations are humantime strings
-//! ("500ms", "5m"). `[defaults]` holds the per-upstream options and the global
-//! `resync`; any per-upstream option can be overridden inside its
-//! `[upstreams.<name>]` table.
+//! The file is TOML. Unknown keys are errors. Durations are strings such as
+//! "500ms" or "5m", read as Pingap reads them ([`crate::duration`]).
+//! `[defaults]` holds the per-upstream options and the global `resync`; any
+//! per-upstream option can be overridden inside its `[upstreams.<name>]` table.
 //!
 //! Name rules (Kubernetes `apimachinery/pkg/util/validation`):
 //! - Service names are DNS-1035 labels: `[a-z]([-a-z0-9]*[a-z0-9])?`, at most 63 chars.
@@ -387,11 +387,11 @@ struct RawConfig {
 struct RawDefaults {
     include_not_ready: Option<bool>,
     drain_terminating: Option<bool>,
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "crate::duration::serde::option")]
     debounce: Option<Duration>,
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "crate::duration::serde::option")]
     debounce_max: Option<Duration>,
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "crate::duration::serde::option")]
     resync: Option<Duration>,
     ip_family: Option<String>,
     external_name: Option<bool>,
@@ -404,9 +404,9 @@ struct RawUpstream {
     services: Vec<String>,
     include_not_ready: Option<bool>,
     drain_terminating: Option<bool>,
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "crate::duration::serde::option")]
     debounce: Option<Duration>,
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "crate::duration::serde::option")]
     debounce_max: Option<Duration>,
     ip_family: Option<String>,
     external_name: Option<bool>,
@@ -920,8 +920,8 @@ fn check_debounce(opts: &UpstreamOptions) -> Result<(), String> {
     if opts.debounce > opts.debounce_max {
         return Err(format!(
             "debounce ({}) must not be greater than debounce_max ({})",
-            humantime::format_duration(opts.debounce),
-            humantime::format_duration(opts.debounce_max)
+            crate::duration::format(opts.debounce),
+            crate::duration::format(opts.debounce_max)
         ));
     }
     Ok(())

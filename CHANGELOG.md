@@ -12,6 +12,9 @@ patch times ten plus our own release number, which keeps every version valid sem
   instead of 1 by default.
 - The minimum Rust version for building is 1.95 (kube 5.2). Updated dependencies, the Rust
   1.100 build image and the pinned GitHub Actions.
+- Durations (config file, etcd URL, health checks, Pingap values) are read by the controller's
+  own parser, which follows Pingap 0.17.0's: the same syntax as before (`500ms`, `1h30m`,
+  `1.5s`, `1d`), without the unmaintained `humantime` crate.
 - Removed the deprecated `ipv4_only` option; use `ip_family` (`"ipv4"` or `"primary"`). A
   config or chart values that still set it are rejected. The chart now sets `ip_family: primary`.
 - Gateway API: editing the `locations` of a hand-made Pingap server whose array holds

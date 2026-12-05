@@ -23,7 +23,7 @@
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] },
     "duration": {
-      "description": "A humantime duration, e.g. \"500ms\", \"5m\".",
+      "description": "A duration, e.g. \"500ms\", \"5m\", \"1h30m\".",
       "type": "string",
       "pattern": "^([0-9]+ *[a-zµ]+ *)+$"
     },
