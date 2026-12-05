@@ -250,9 +250,10 @@ fi
 # Skipped by default:
 # - BackendTLSPolicyTLSRouteTerminate: a Pingap stream dials its upstreams over plain
 #   TCP, so a TLSRoute in Terminate mode can not re-encrypt to the backend.
-# - TLSRouteHostnameIntersection: its four Gateways share the shared servers (one
-#   address, one stream on 443), so the SNI routes of one serve the hostnames another
-#   must reject; it needs an address per Gateway.
+# - TLSRouteHostnameIntersection: its Gateways get a group each (g5 to g8), and a name
+#   no TLSRoute has goes to the group's HTTPS server, which completes the handshake with
+#   Pingap's default certificate (certificates are global; a hostless HTTPS listener of
+#   another Gateway sets it) instead of refusing the connection.
 # (README, TLSRoute and TCPRoute, "Not supported".)
 SKIP_TESTS="${CONF_SKIP_TESTS-BackendTLSPolicyTLSRouteTerminate,TLSRouteHostnameIntersection}"
 if [[ -n "$SKIP_TESTS" ]]; then

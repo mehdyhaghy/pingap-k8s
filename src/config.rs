@@ -242,6 +242,10 @@ pub struct GatewayGroup {
     /// Listener port -> port of the Pingap server (a Service `port` -> its
     /// `targetPort`). A listener port that is not mapped is the server port.
     pub ports: BTreeMap<u16, u16>,
+    /// Port (after `ports`) -> port of the Pingap server of the HTTP and HTTPS listeners
+    /// on it: a stream on the port in front of the server (TLS Passthrough and HTTPS on
+    /// one port), like `[gateway] server_ports`.
+    pub server_ports: BTreeMap<u16, u16>,
 }
 
 #[derive(Deserialize)]
@@ -296,6 +300,8 @@ struct RawGatewayGroup {
     addresses: Vec<String>,
     #[serde(default)]
     ports: Vec<String>,
+    #[serde(default)]
+    server_ports: Vec<String>,
 }
 
 impl Default for RawGateway {
@@ -866,12 +872,15 @@ fn build_gateway_group(raw: RawGatewayGroup) -> Result<GatewayGroup, String> {
     }
     check_addresses(&raw.addresses).map_err(|r| format!("addresses: {r}"))?;
     let ports = parse_port_map(&raw.ports).map_err(|r| format!("ports: {r}"))?;
+    let server_ports =
+        parse_port_map(&raw.server_ports).map_err(|r| format!("server_ports: {r}"))?;
     Ok(GatewayGroup {
         name: raw.name,
         servers,
         streams,
         addresses: raw.addresses,
         ports,
+        server_ports,
     })
 }
 
@@ -1795,6 +1804,7 @@ addresses = ["192.0.2.9"]
                     streams: vec!["gw-a-tls".into()],
                     addresses: vec!["a.example.com".into()],
                     ports: BTreeMap::from([(80, 9080), (443, 9443)]),
+                    server_ports: BTreeMap::new(),
                 },
                 GatewayGroup {
                     name: "b".into(),
@@ -1802,6 +1812,7 @@ addresses = ["192.0.2.9"]
                     streams: vec![],
                     addresses: vec!["192.0.2.9".into()],
                     ports: BTreeMap::new(),
+                    server_ports: BTreeMap::new(),
                 },
             ]
         );

@@ -25,6 +25,11 @@ logLevel: "info,pingap_k8s=debug"
 # (HTTPRouteMultipleGateways, GRPCRouteMultipleGateways). The Gateways the tests
 # create share the seed's servers below. The plain group servers set enabled_h2
 # (h2c), which the GRPCRoute tests and HTTPRouteBackendProtocolH2C need.
+#
+# Groups g5 to g8 put a stream on 443 in front of their HTTPS server (streamPort):
+# a Gateway on 80 and 443 only, TLS Passthrough included, takes a free one, so the
+# four Gateways of TLSRouteHostnameIntersection get an address each and their SNI
+# routes are not merged (the test itself stays skipped: scripts/conformance.sh).
 gateway:
   enabled: true
   namespaces:
@@ -56,6 +61,22 @@ gateway:
       ports:
         - { port: 80, targetPort: 9104, settings: { enabled_h2: true } }
         - { port: 443, targetPort: 9404, tls: true }
+    - name: g5
+      ports:
+        - { port: 80, targetPort: 9105, settings: { enabled_h2: true } }
+        - { port: 443, targetPort: 9405, tls: true, streamPort: 9505, settings: { proxy_protocol: true } }
+    - name: g6
+      ports:
+        - { port: 80, targetPort: 9106, settings: { enabled_h2: true } }
+        - { port: 443, targetPort: 9406, tls: true, streamPort: 9506, settings: { proxy_protocol: true } }
+    - name: g7
+      ports:
+        - { port: 80, targetPort: 9107, settings: { enabled_h2: true } }
+        - { port: 443, targetPort: 9407, tls: true, streamPort: 9507, settings: { proxy_protocol: true } }
+    - name: g8
+      ports:
+        - { port: 80, targetPort: 9108, settings: { enabled_h2: true } }
+        - { port: 443, targetPort: 9408, tls: true, streamPort: 9508, settings: { proxy_protocol: true } }
 
 etcd:
   deploy: true

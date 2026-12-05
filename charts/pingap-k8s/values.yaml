@@ -97,6 +97,13 @@ gateway:
   #         tls: true         # HTTPS listeners (global_certificates and
   #                           # strict_sni server)
   #         settings: {}      # more fields of the Pingap server, e.g. enabled_h2
+  #         streamPort: 9543  # optional, needs gateway.l4Routes: a stream on this
+  #                           # pod port takes the listener port, passes TLSRoute
+  #                           # hostnames through and sends the rest to the HTTPS
+  #                           # server, which then listens on 127.0.0.1:targetPort.
+  #                           # With settings.proxy_protocol: true the stream sends
+  #                           # the client address (needs basic.trusted_proxies
+  #                           # with 127.0.0.1 in the seed).
   #     addresses: []
   groups: []
   # Pingap health_check of generated upstreams, e.g.

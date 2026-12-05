@@ -35,7 +35,7 @@ spec:
         {{- range (include "pingap-k8s.gatewayGroups" $ | fromJsonArray) }}
         {{- range .ports }}
         # Gateway server group listener port {{ int .port }}.
-        - port: {{ int .targetPort }}
+        - port: {{ int .podPort }}
           protocol: TCP
         {{- end }}
         {{- end }}

@@ -1008,6 +1008,7 @@ fn options(u: &mut Unstructured<'_>) -> Result<TranslateOptions> {
             streams: Vec::new(),
             addresses: vec!["192.0.2.50".into()],
             ports: BTreeMap::from([(80, 10080)]),
+            server_ports: BTreeMap::new(),
         });
     }
     let servers = if rarely(u, 4)? {

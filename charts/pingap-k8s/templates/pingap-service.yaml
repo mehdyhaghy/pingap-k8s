@@ -75,7 +75,7 @@ spec:
     {{- range .ports }}
     - name: {{ ternary "https" "http" .tls }}-{{ int .port }}
       port: {{ int .port }}
-      targetPort: {{ int .targetPort }}
+      targetPort: {{ int .podPort }}
       protocol: TCP
     {{- end }}
 {{- end }}

@@ -200,7 +200,18 @@ DNS name), ports ([{port, targetPort, tls, server}], server = "gw-<name>-<port>"
 {{- end }}
 {{- $listenerPorts = append $listenerPorts $port }}
 {{- $targets = append $targets $target }}
-{{- $ports = append $ports (dict "port" $port "targetPort" $target "tls" ($p.tls | default false) "server" (printf "gw-%s-%d" $name $port) "settings" ($p.settings | default dict)) }}
+{{- /* streamPort: a stream on that pod port in front of the HTTPS server (TLS Passthrough and HTTPS on one port). */}}
+{{- $streamPort := int ($p.streamPort | default 0) }}
+{{- if $streamPort }}
+{{- if not $p.tls }}
+{{- fail (printf "gateway.groups[%d].ports[%d]: streamPort needs tls: true" $i $j) }}
+{{- end }}
+{{- if or (gt $streamPort 65535) (has $streamPort $targets) (eq $streamPort (int $.Values.pingap.httpPort)) (eq $streamPort (int $.Values.pingap.admin.port)) }}
+{{- fail (printf "gateway.groups[%d].ports[%d]: streamPort %d is out of range or already in use" $i $j $streamPort) }}
+{{- end }}
+{{- $targets = append $targets $streamPort }}
+{{- end }}
+{{- $ports = append $ports (dict "port" $port "targetPort" $target "streamPort" $streamPort "podPort" (ternary $streamPort $target (gt $streamPort 0)) "tls" ($p.tls | default false) "server" (printf "gw-%s-%d" $name $port) "stream" (ternary (printf "gw-%s-%d-stream" $name $port) "" (gt $streamPort 0)) "settings" ($p.settings | default dict)) }}
 {{- end }}
 {{- if not $ports }}
 {{- fail (printf "gateway.groups[%d].ports: at least one port is required" $i) }}
@@ -219,8 +230,28 @@ DNS name), ports ([{port, targetPort, tls, server}], server = "gw-<name>-<port>"
 
 # Gateway server group {{ $group }}: listener port {{ int .port }}.
 {{- $server := .server }}
+{{- if .streamPort }}
+{{- if and (.settings).proxy_protocol $.Values.pingap.seed.enabled (not (regexMatch "(?m)^\\s*trusted_proxies\\s*=" ($.Values.pingap.seed.config | default ""))) }}
+{{- fail (printf "gateway.groups: server %s sets proxy_protocol: add trusted_proxies = [\"127.0.0.1\"] to [basic] in pingap.seed.config" $server) }}
+{{- end }}
+# The stream {{ .stream }} on {{ int .streamPort }} passes TLSRoute hostnames through and
+# sends the rest to the HTTPS server {{ $server }}.
+[streams.{{ .stream }}]
+addr = "[::]:{{ int .streamPort }}"
+upstream = "{{ .stream }}-https"
+
+[upstreams.{{ .stream }}-https]
+addrs = ["127.0.0.1:{{ int .targetPort }}"]
+{{- if (.settings).proxy_protocol }}
+send_proxy_protocol = "v2"
+{{- end }}
+
+[servers.{{ $server }}]
+addr = "127.0.0.1:{{ int .targetPort }}"
+{{- else }}
 [servers.{{ $server }}]
 addr = "[::]:{{ int .targetPort }}"
+{{- end }}
 {{- if .tls }}
 global_certificates = true
 {{- if not (hasKey .settings "strict_sni") }}
@@ -491,12 +522,22 @@ pingap_selector = {{ include "pingap-k8s.tomlString" $gen.selector }}
 [[gateway.groups]]
 name = {{ include "pingap-k8s.tomlString" .name }}
 {{- $servers := list }}
+{{- $streams := list }}
 {{- $ports := list }}
+{{- $serverPorts := list }}
 {{- range .ports }}
 {{- $servers = append $servers .server }}
-{{- $ports = append $ports (printf "%d:%d" (int .port) (int .targetPort)) }}
+{{- $ports = append $ports (printf "%d:%d" (int .port) (int .podPort)) }}
+{{- if .streamPort }}
+{{- $streams = append $streams .stream }}
+{{- $serverPorts = append $serverPorts (printf "%d:%d" (int .streamPort) (int .targetPort)) }}
+{{- end }}
 {{- end }}
 servers = {{ include "pingap-k8s.tomlValue" $servers }}
+{{- if $streams }}
+streams = {{ include "pingap-k8s.tomlValue" $streams }}
+server_ports = {{ include "pingap-k8s.tomlValue" $serverPorts }}
+{{- end }}
 addresses = {{ include "pingap-k8s.tomlValue" .addresses }}
 ports = {{ include "pingap-k8s.tomlValue" $ports }}
 {{- end }}
