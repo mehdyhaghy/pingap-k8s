@@ -446,7 +446,7 @@ fn wanted_listeners(
         .collect();
     let mut gateways = our_gateways(input);
     gateways.sort_by_cached_key(|g| age_key(&g.metadata));
-    let assigned = assign_groups(options, &gateways);
+    let assigned = assign_groups(options, input.servers, input.streams, &gateways);
     let keys: BTreeSet<GatewayKey> = gateways.iter().map(|g| object_key(&g.metadata)).collect();
     let sets = our_listener_sets(input, &keys);
     let mut ports: BTreeMap<u16, PortUse> = BTreeMap::new();
@@ -566,7 +566,7 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
     // ---- Gateways, their server groups, listeners and ListenerSets ----
     let mut gateways = our_gateways(input);
     gateways.sort_by_cached_key(|g| age_key(&g.metadata));
-    let assigned = assign_groups(options, &gateways);
+    let assigned = assign_groups(options, input.servers, input.streams, &gateways);
     let policies = BackendTlsPolicies::new(input.policies, input.config_maps);
     // Gateway -> its backend client certificate, or why it is not usable.
     let client_certs: BTreeMap<GatewayKey, ClientCertificate> = gateways
@@ -1853,10 +1853,16 @@ fn requested_addresses(gateway: &Gateway) -> Result<Vec<String>, String> {
 ///    Groups asked for this way are given to no other Gateway.
 /// 2. A Gateway whose `status.addresses` are the addresses of a group keeps it, so a
 ///    restart or a new leader does not move Gateways.
-/// 3. The other Gateways, oldest first, take the free groups in config order.
+/// 3. The other Gateways, oldest first, take the free groups in config order, each the
+///    first one with a server or stream for every listener port (see [`group_serves`]).
 /// 4. The rest go to the shared group; with groups configured and no shared address,
 ///    they are not programmed (`AddressNotAssigned`).
-fn assign_groups(options: &TranslateOptions, gateways: &[&Arc<Gateway>]) -> Vec<Assigned> {
+fn assign_groups(
+    options: &TranslateOptions,
+    servers: &[ServerInfo],
+    streams: &[StreamInfo],
+    gateways: &[&Arc<Gateway>],
+) -> Vec<Assigned> {
     let groups = &options.groups;
     let shared = groups.is_empty() || !options.addresses.is_empty();
     let mut taken = vec![false; groups.len()];
@@ -1933,9 +1939,13 @@ fn assign_groups(options: &TranslateOptions, gateways: &[&Arc<Gateway>]) -> Vec<
         }
     }
     out.into_iter()
-        .map(|assigned| {
+        .zip(gateways)
+        .map(|(assigned, gateway)| {
             assigned.unwrap_or_else(|| {
-                let placement = match taken.iter().position(|t| !t) {
+                let free = (0..groups.len()).find(|&gi| {
+                    !taken[gi] && group_serves(options, &groups[gi], servers, streams, gateway)
+                });
+                let placement = match free {
                     Some(gi) => {
                         taken[gi] = true;
                         Placement::Group(gi)
@@ -1956,6 +1966,36 @@ fn assign_groups(options: &TranslateOptions, gateways: &[&Arc<Gateway>]) -> Vec<
             })
         })
         .collect()
+}
+
+/// Whether `group` has a server for every HTTP and HTTPS listener port of `gateway` and,
+/// with `l4_routes`, a stream for every TLS and TCP one: a free group that does not is
+/// left to another Gateway, so the Gateway's listeners are not `PortUnavailable` there.
+fn group_serves(
+    options: &TranslateOptions,
+    group: &crate::config::GatewayGroup,
+    servers: &[ServerInfo],
+    streams: &[StreamInfo],
+    gateway: &Gateway,
+) -> bool {
+    gateway.spec.listeners.iter().all(|l| {
+        let Ok(port) = u16::try_from(l.port) else {
+            return true;
+        };
+        let mapped = group.ports.get(&port).copied().unwrap_or(port);
+        match l.protocol.as_str() {
+            "HTTP" | "HTTPS" => {
+                let port = group.server_ports.get(&mapped).copied().unwrap_or(mapped);
+                servers
+                    .iter()
+                    .any(|s| group.servers.contains(&s.name) && s.ports.contains(&port))
+            }
+            "TLS" | "TCP" if options.l4_routes => streams
+                .iter()
+                .any(|s| group.streams.contains(&s.name) && s.ports.contains(&mapped)),
+            _ => true,
+        }
+    })
 }
 
 /// Whether a stored server belongs to the shared group: listed in `servers` (every
@@ -1984,8 +2024,8 @@ struct Place<'s> {
     streams: Vec<&'s StreamInfo>,
     /// Listener port -> server or stream port (groups only).
     ports: Option<&'s BTreeMap<u16, u16>>,
-    /// Listener port -> server port for HTTP and HTTPS listeners only (shared group:
-    /// `[gateway] server_ports`), applied after `ports`.
+    /// Port -> server port for HTTP and HTTPS listeners only (`server_ports` of the
+    /// shared group or of the group), applied after `ports`.
     server_ports: Option<&'s BTreeMap<u16, u16>>,
 }
 
@@ -2006,7 +2046,7 @@ fn placement_servers<'s>(input: &TranslateInput<'s>, placement: &Placement) -> O
                     .filter(|s| group.streams.contains(&s.name))
                     .collect(),
                 ports: Some(&group.ports),
-                server_ports: None,
+                server_ports: Some(&group.server_ports),
             })
         }
         Placement::Shared => Some(Place {
@@ -7553,6 +7593,7 @@ mod tests {
             streams: Vec::new(),
             addresses: vec![address.into()],
             ports: ports.iter().copied().collect(),
+            server_ports: BTreeMap::new(),
         }
     }
 
@@ -7782,11 +7823,44 @@ mod tests {
 
     #[test]
     fn group_port_without_server_is_unavailable() {
-        let g = gateway("ns", "gw", 0, json!([http_listener("http", 8080, None)]));
+        // Asked for by address: the group, and no server there for 8080.
+        let g = with_spec_addresses(
+            gateway("ns", "gw", 0, json!([http_listener("http", 8080, None)])),
+            json!([{"type": "Hostname", "value": "a.example.com"}]),
+        );
         let d = grouped_world().gw(g).run();
         assert_eq!(
             listener_cond(&d, "gw", "http", "Accepted"),
             tf("False", "PortUnavailable")
+        );
+    }
+
+    #[test]
+    fn free_group_goes_to_a_gateway_it_serves() {
+        // The oldest Gateway needs port 8080, which group `a` has no server for: it
+        // stays on the shared servers, and the next one, on 80 and 443, takes the group.
+        let w = grouped_world()
+            .gw(gateway(
+                "ns",
+                "odd",
+                0,
+                json!([http_listener("http", 8080, None)]),
+            ))
+            .gw(gateway(
+                "ns",
+                "fits",
+                1,
+                json!([
+                    http_listener("http", 80, None),
+                    https_listener("https", None, "cert")
+                ]),
+            ));
+        let d = w.run();
+        assert_eq!(status_addresses(&d, "fits"), vec!["a.example.com"]);
+        assert_ne!(status_addresses(&d, "odd"), vec!["a.example.com"]);
+        assert_eq!(
+            listener_cond(&d, "odd", "http", "Accepted"),
+            tf("True", "Accepted")
         );
     }
 
@@ -9515,6 +9589,83 @@ mod tests {
         assert_eq!(service("a.example.com"), "web");
         assert_eq!(service("c.example.com"), "api");
         assert_eq!(listener_status(&d, "gw", "tls").attached_routes, 2);
+    }
+
+    #[test]
+    fn group_server_ports_give_each_gateway_its_own_sni_routes() {
+        // Two groups, each with a stream on 9505/9506 for listener port 443 in front of its
+        // HTTPS server: two TLS Passthrough Gateways on 443 get a group each, so the
+        // `*.com` route of one is not in the stream of the other.
+        let mut w = l4_world();
+        for (g, n) in [("p", 0u16), ("q", 1)] {
+            w.servers
+                .push(server(&format!("gw-{g}-https"), &[9405 + n], true));
+            w.streams
+                .push(stream(&format!("gw-{g}-443"), &[9505 + n], false));
+            let mut grp = group(
+                g,
+                &[&format!("gw-{g}-https")],
+                &format!("{g}.example.com"),
+                &[(443, 9505 + n)],
+            );
+            grp.streams = vec![format!("gw-{g}-443")];
+            grp.server_ports = BTreeMap::from([(9505 + n, 9405 + n)]);
+            w.options.groups.push(grp);
+        }
+        w.options.addresses = vec!["shared.example.com".into()];
+        for (gw, age) in [("exact", 0), ("wide", 1)] {
+            let host = (gw == "exact").then_some("abc.example.com");
+            w = w.gw(gateway(
+                "ns",
+                gw,
+                age,
+                json!([tls_listener("pass", 443, host, "Passthrough")]),
+            ));
+        }
+        for (name, gw, host) in [("r1", "exact", "*.example.com"), ("r2", "wide", "*.com")] {
+            let mut r = tls_route(name, 2, &[host], json!([backend("pg", 5432)]));
+            r.spec.parent_refs.as_mut().unwrap()[0].name = gw.into();
+            w.tls_routes.push(Arc::new(r));
+        }
+        let d = w.run();
+        assert_eq!(status_addresses(&d, "exact"), vec!["p.example.com"]);
+        assert_eq!(status_addresses(&d, "wide"), vec!["q.example.com"]);
+        let p = &d.stream_targets["gw-p-443"].sni_routes;
+        let q = &d.stream_targets["gw-q-443"].sni_routes;
+        assert!(
+            p.contains_key("abc.example.com") && !p.contains_key("*.com"),
+            "{p:?}"
+        );
+        assert!(
+            q.contains_key("*.com") && !q.contains_key("abc.example.com"),
+            "{q:?}"
+        );
+
+        // An HTTPS Gateway that asks for group p is served by its HTTPS server.
+        let mut w = w.gw(with_spec_addresses(
+            gateway(
+                "ns",
+                "web",
+                3,
+                json!([https_listener("https", Some("web.example.com"), "cert")]),
+            ),
+            json!([{"type": "Hostname", "value": "p.example.com"}]),
+        ));
+        w.secret("ns", "cert");
+        let d = w
+            .rt(route(
+                "ns",
+                "web",
+                4,
+                json!({"parentRefs": [{"name": "web"}],
+                   "rules": [{"backendRefs": [backend("pg", 5432)]}]}),
+            ))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "web", "https", "Programmed"),
+            tf("True", "Programmed")
+        );
+        assert_eq!(d.server_locations["gw-p-https"].len(), 1);
     }
 
     #[test]

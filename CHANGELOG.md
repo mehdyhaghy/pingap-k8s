@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Gateway API: a server group takes `server_ports` like the shared servers, so a group can
+  serve TLS Passthrough and HTTPS listeners on one port; in the chart, a group port with
+  `streamPort` seeds the stream, its fallback upstream and the HTTPS server behind it
+  (`settings.proxy_protocol: true` keeps the client address).
+- Gateway API: a free server group goes only to a Gateway it has a server or stream for every
+  listener port of; the others stay on the shared servers instead of getting
+  `PortUnavailable` listeners in the group.
+- GitHub Releases take the version's CHANGELOG section as their notes.
+- The conformance setup has four more groups (g5 to g8) with a stream on 443, which give the
+  Gateways of TLSRouteHostnameIntersection an address each. The test stays skipped: a name
+  without a TLSRoute reaches the HTTPS server, which answers with Pingap's (global) default
+  certificate instead of refusing the connection (README, "TLSRoute and TCPRoute").
+
 ## 0.17.0 (2026-12-05)
 
 Tested with Pingap 0.17.0 (`pingap.image.tag`). Versions still follow Pingap, now as Pingap's

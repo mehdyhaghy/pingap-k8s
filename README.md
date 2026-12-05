@@ -536,10 +536,29 @@ gateway:
 ```
 
 A Gateway gets a group by, in order: its `spec.addresses` naming the group's addresses; the group
-it already has (`status.addresses`); the oldest Gateways take free groups in config order; the
-rest share the shared servers (`Programmed=False`, `AddressNotAssigned`, when there is no shared
+it already has (`status.addresses`); the oldest Gateways take free groups in config order, each
+the first one with a server for every HTTP and HTTPS listener port and a stream for every TLS and
+TCP one (`gateway.l4_routes`); the rest share the shared servers (`Programmed=False`, `AddressNotAssigned`, when there is no shared
 address). A Gateway that asks for an address the controller does not serve is not programmed
 (`AddressNotUsable`).
+
+With `gateway.l4Routes`, a TLS port of a group can carry TLS Passthrough and HTTPS listeners
+together (see [TLS Passthrough and HTTPS on one port](#tls-passthrough-and-https-on-one-port)):
+`streamPort` puts a stream on that pod port, which the group's Service sends the listener port to.
+The stream passes TLSRoute hostnames through and sends the rest to the HTTPS server, which then
+listens on `127.0.0.1:<targetPort>`. With `settings: { proxy_protocol: true }` the stream sends
+the client address on (the seed must set `trusted_proxies = ["127.0.0.1"]` in `[basic]`; the
+chart checks it). In the controller config this is the group's `streams` and
+`server_ports = ["<streamPort>:<targetPort>"]`.
+
+```yaml
+gateway:
+  l4Routes: true
+  groups:
+    - name: a
+      ports:
+        - { port: 443, targetPort: 9443, tls: true, streamPort: 9543 }
+```
 
 The seed writes only to an empty etcd prefix: to add a group to an existing install, create its
 servers by hand and restart Pingap.
@@ -639,7 +658,11 @@ same port of one Gateway both get `Accepted=False` with `ProtocolConflict`.
 Gateways on the same servers share a stream per port: their TLSRoute hostnames are merged into
 its `sni_routes`, so a `*.com` route of one Gateway also takes `other.com` connections sent to
 another. Give a Gateway that must not share hostnames a [server group](#server-groups) with
-streams of its own.
+streams of its own (`streamPort`). A name that no TLSRoute of the stream has goes to its
+fallback, the HTTPS server, which completes the TLS handshake with Pingap's default certificate
+when one is set: Pingap certificates are global, and the certificate of an HTTPS listener without
+`hostname` (of any Gateway) is the default. Such a client gets a certificate for another name
+and no TLSRoute backend.
 
 #### TLS Passthrough and HTTPS on one port
 
