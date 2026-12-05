@@ -68,7 +68,7 @@ exposure-check:
 # times ten in the patch (Pingap 0.16.2: 0.16.20 to 0.16.29; Pingap 0.17.0: 0.17.0 to
 # 0.17.9), the same in Cargo.toml and Chart.yaml.
 version-check:
-	@echo "version-check: $$(scripts/check-version.sh)"
+	@v=$$(scripts/check-version.sh) && scripts/release-notes.sh "$$v" > /dev/null && echo "version-check: $$v (CHANGELOG section found)"
 
 # Regenerate the plain manifests from the chart with the default values.
 manifests:

@@ -68,6 +68,8 @@ jobs:
           fail=0
           cargo_version=$(scripts/check-version.sh) || fail=1
           echo "version: $cargo_version"
+          # The release notes are the version's CHANGELOG section.
+          scripts/release-notes.sh "$cargo_version" > /dev/null || fail=1
 
           publish=false
           if [ "$REF_TYPE" = "tag" ]; then
@@ -377,10 +379,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          scripts/release-notes.sh "$VERSION" > dist/release-notes.md
           gh release create "$TAG" \
             --verify-tag \
             --title "$TAG" \
-            --generate-notes \
+            --notes-file dist/release-notes.md \
             "dist/pingap-k8s-$VERSION.tgz" \
             "dist/pingap-k8s.yaml#pingap-k8s.yaml" \
             dist/kubectl-pingap_"$VERSION"_*.tar.gz \

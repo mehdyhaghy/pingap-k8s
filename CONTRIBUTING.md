@@ -126,7 +126,8 @@ Pingap 0.17.1 is `0.17.10`. The Pingap version is `pingap.image.tag` in the char
    `charts/pingap-k8s/Chart.yaml`. For a new Pingap version, also set
    `pingap.image.tag` in `charts/pingap-k8s/values.yaml` and start again at release number 0. Run
    `cargo check` to update `Cargo.lock`, then `make manifests` and `make check`. Move the
-   CHANGELOG `Unreleased` entries under the new version.
+   CHANGELOG `Unreleased` entries under the new version, `## <version> (<date>)`: that section
+   becomes the release notes (`scripts/release-notes.sh <version>` prints them).
 2. Commit, merge to `main`, then tag and push the tag:
 
    ```sh
@@ -134,12 +135,12 @@ Pingap 0.17.1 is `0.17.10`. The Pingap version is `pingap.image.tag` in the char
    git push origin v<version>
    ```
 
-The `release` workflow fails if the tag does not match both files or the version does not follow
-the Pingap version. Otherwise it runs the whole `ci` workflow and publishes nothing unless it
+The `release` workflow fails if the tag does not match both files, the version does not follow
+the Pingap version or the CHANGELOG has no section for it. Otherwise it runs the whole `ci` workflow and publishes nothing unless it
 passes. Then it pushes the `linux/amd64` + `linux/arm64` image to
 `ghcr.io/mehdyhaghy/pingap-k8s:<version>` and `:latest` (with SBOM and provenance attestations),
 pushes the chart to `oci://ghcr.io/mehdyhaghy/charts/pingap-k8s`, and creates a GitHub Release
-with generated notes, the chart package, `pingap-k8s.yaml` (plain manifests pinned to the release
+with the version's CHANGELOG section as notes, the chart package, `pingap-k8s.yaml` (plain manifests pinned to the release
 image) and the kubectl plugin archives (Linux, macOS, Windows) and krew manifest, then publishes
 the `kubectl-pingap` crate on crates.io with trusted publishing (no stored token; a version
 already there is skipped). crates.io accepts it only after the crate exists and its settings
