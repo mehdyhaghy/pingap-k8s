@@ -71,8 +71,9 @@
 //! `request_headers` / `response_headers` plugins (a Host header set or added goes to
 //! the location's `proxy_set_headers`, as the plugin refuses Host); RequestRedirect ->
 //! the `redirect` plugin; URLRewrite -> the location's `rewrite` and a Host in
-//! `proxy_set_headers`; CORS -> the `cors` plugin; RequestMirror -> one `mirror` plugin
-//! each. Those two and a rule's `retry` and `timeouts` are in [`extended`] (a route
+//! `proxy_set_headers`; CORS -> the `cors` plugin (and, for a `*` that has to echo the
+//! request with `allowCredentials`, location variants, see [`cors_locations`]);
+//! RequestMirror -> one `mirror` plugin each. Those two and a rule's `retry` and `timeouts` are in [`extended`] (a route
 //! with `retry.backoff` is not accepted). Filters on backendRefs (RequestHeaderModifier,
 //! ResponseHeaderModifier and URLRewrite) are supported when every backendRef of the rule with
 //! a weight above zero has the same ones; they run after the filters of the rule, for
@@ -171,7 +172,7 @@ pub const KIND_SECRET: &str = "Secret";
 
 /// The features of the Gateway API conformance suite this provider implements, sorted
 /// as `status.supportedFeatures` must be.
-pub const SUPPORTED_FEATURES: [&str; 34] = [
+pub const SUPPORTED_FEATURES: [&str; 35] = [
     "BackendTLSPolicy",
     "GRPCRoute",
     "GRPCRouteNamedRouteRule",
@@ -190,6 +191,7 @@ pub const SUPPORTED_FEATURES: [&str; 34] = [
     "HTTPRouteBackendProtocolWebSocket",
     "HTTPRouteBackendTimeout",
     "HTTPRouteBackendURLRewrite",
+    "HTTPRouteCORS",
     "HTTPRouteHostRewrite",
     "HTTPRouteNamedRouteRule",
     "HTTPRouteParentRefPort",
@@ -904,7 +906,7 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
                                         ),
                                     );
                                 }
-                                let mut candidate = build_location(
+                                for mut candidate in cors_locations(
                                     kind,
                                     &key,
                                     age,
@@ -913,19 +915,20 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
                                     server,
                                     host.as_deref(),
                                     listener,
-                                );
-                                if candidate.entry.upstream.is_some()
-                                    && let Some((name, kind)) = &upstream
-                                {
-                                    candidate.entry.upstream = Some(name.clone());
-                                    upstreams
-                                        .entry(name.clone())
-                                        .or_insert_with(|| kind.clone());
+                                ) {
+                                    if candidate.entry.upstream.is_some()
+                                        && let Some((name, kind)) = &upstream
+                                    {
+                                        candidate.entry.upstream = Some(name.clone());
+                                        upstreams
+                                            .entry(name.clone())
+                                            .or_insert_with(|| kind.clone());
+                                    }
+                                    candidates
+                                        .entry(server.clone())
+                                        .or_default()
+                                        .push(candidate);
                                 }
-                                candidates
-                                    .entry(server.clone())
-                                    .or_default()
-                                    .push(candidate);
                             }
                         }
                     }
@@ -3367,6 +3370,9 @@ struct Rule {
     /// Retries and timeouts.
     options: LocationOptions,
     tls_targets: Vec<Target>,
+    /// The location variants of a CORS filter that echoes request headers (empty: one
+    /// location per match).
+    cors_variants: Vec<extended::CorsVariant>,
 }
 
 fn compile_rule(
@@ -3451,13 +3457,20 @@ fn compile_rule(
     let mut rewrite = None;
     let mut redirect = None;
     let mut mirror_issues = Vec::new();
+    let mut cors_variants = Vec::new();
     for filter in rule.filters.iter().flatten() {
         match filter.r#type {
             HttpRouteRulesFiltersType::Cors => {
                 let Some(cors) = filter.cors.as_ref() else {
                     return Err("cors is missing".into());
                 };
-                plugins.extend(extended::cors_plugin(cors)?);
+                if let Some(cors) = extended::cors_plugin(cors)? {
+                    if !cors_variants.is_empty() && !cors.variants.is_empty() {
+                        return Err("more than one CORS filter is not supported".into());
+                    }
+                    plugins.push(cors.plugin);
+                    cors_variants = cors.variants;
+                }
                 continue;
             }
             HttpRouteRulesFiltersType::RequestMirror => {
@@ -3514,6 +3527,7 @@ fn compile_rule(
         backend_issues: backends.issues,
         options,
         tls_targets: backends.tls_targets,
+        cors_variants,
     })
 }
 
@@ -4302,6 +4316,9 @@ struct Order {
     route: usize,
     rule: usize,
     match_index: usize,
+    /// The CORS variant of the match ([`Rule::cors_variants`]): the variants of one match
+    /// are tried in their order, right before what comes after the match.
+    cors_variant: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4392,8 +4409,47 @@ fn build_location(
             route: age,
             rule: rule.index,
             match_index: m.index,
+            cors_variant: 0,
         },
     }
+}
+
+/// The locations of one match: [`build_location`], or one per CORS variant of the rule
+/// ([`extended::cors_variants`]). A variant adds its required request headers to the
+/// match (without a value: present) and its plugin after the others. It keeps the
+/// precedence of the match (the required headers do not count as header matches), so
+/// the variants take only requests the match itself would take.
+#[allow(clippy::too_many_arguments)]
+fn cors_locations(
+    kind: RouteKind,
+    route: &RouteKey,
+    age: usize,
+    rule: &Rule,
+    m: &Match,
+    server: &str,
+    host: Option<&str>,
+    listener: &Listener<'_>,
+) -> Vec<Candidate> {
+    if rule.cors_variants.is_empty() {
+        return vec![build_location(
+            kind, route, age, rule, m, server, host, listener,
+        )];
+    }
+    rule.cors_variants
+        .iter()
+        .enumerate()
+        .map(|(i, variant)| {
+            let mut with = m.clone();
+            with.headers.extend(variant.present.iter().cloned());
+            let mut candidate =
+                build_location(kind, route, age, rule, &with, server, host, listener);
+            candidate.order.headers = std::cmp::Reverse(m.headers.len());
+            candidate.order.cors_variant = i;
+            candidate.entry.plugins.push(variant.plugin.0.clone());
+            candidate.plugins.push(variant.plugin.clone());
+            candidate
+        })
+        .collect()
 }
 
 /// The `redirect` plugin of a RequestRedirect, for one location: the target follows
@@ -6279,7 +6335,7 @@ mod tests {
             json!([{"type": "ResponseHeaderModifier", "responseHeaderModifier": {"add": [{"name": "X", "value": ":path"}]}}]),
             json!([{"type": "RequestHeaderModifier", "requestHeaderModifier": {"remove": ["Host"]}}]),
             json!([{"type": "RequestMirror", "requestMirror": {"backendRef": {"name": "web", "port": 80}, "percent": 101}}]),
-            json!([{"type": "CORS", "cors": {"allowOrigins": ["*"], "allowHeaders": ["*"], "allowCredentials": true}}]),
+            json!([{"type": "CORS", "cors": {"allowOrigins": ["ftp://a.example.com"]}}]),
             json!([{"type": "ExtensionRef", "extensionRef": {"group": "x", "kind": "y", "name": "z"}}]),
             json!([{"type": "URLRewrite", "urlRewrite": {"path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": "/x"}}}]),
         ] {
@@ -6938,6 +6994,119 @@ mod tests {
         assert_eq!(plugins[0].fields["allow_methods"].as_str(), Some("GET"));
         assert_eq!(plugins[0].fields["max_age"].as_str(), Some("60s"));
         assert!(l.upstream.is_some());
+    }
+
+    #[test]
+    fn cors_wildcards_with_credentials_get_echo_variants() {
+        let cors = json!([{"type": "CORS", "cors": {
+            "allowOrigins": ["*"], "allowMethods": ["*"], "allowHeaders": ["*"],
+            "allowCredentials": true}}]);
+        let d = World::new()
+            .gw(basic_gateway())
+            .rt(route(
+                "ns",
+                "cors",
+                0,
+                json!({"rules": [{
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/a"}}],
+                    "filters": cors, "backendRefs": [backend("web", 80)]}]}),
+            ))
+            .rt(route(
+                "ns",
+                "header",
+                1,
+                json!({"rules": [{
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/a"},
+                                 "headers": [{"name": "x-foo", "value": "1"}]}],
+                    "backendRefs": [backend("web", 80)]}]}),
+            ))
+            .run();
+        assert_eq!(
+            route_cond(&d, &rkey("ns", "cors"), "Accepted"),
+            tf("True", "Accepted")
+        );
+        let locs = locations(&d, "http");
+        // The newer route has a header match, so it still goes first: the required
+        // headers of the variants do not count as matches.
+        let summary: Vec<(&str, Vec<&str>)> = locs
+            .iter()
+            .map(|l| {
+                (
+                    l.owner.name.as_str(),
+                    l.match_headers.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("header", vec!["x-foo:1"]),
+                (
+                    "cors",
+                    vec![
+                        "access-control-request-method",
+                        "access-control-request-headers"
+                    ]
+                ),
+                ("cors", vec!["access-control-request-headers"]),
+                ("cors", vec!["access-control-request-method"]),
+                ("cors", vec![]),
+            ]
+        );
+        assert!(locs.windows(2).all(|w| w[0].weight > w[1].weight));
+        for l in &locs[1..] {
+            assert_eq!(l.path, "~^/a(/|$)");
+            assert!(l.upstream.is_some());
+            let plugins = plugins_of(&d, l);
+            assert_eq!(plugins.len(), 2);
+            assert_eq!(plugins[0].category, "cors");
+            assert_eq!(plugins[1].category, "response_headers");
+            assert_eq!(plugins[1].fields["always"].as_bool(), Some(true));
+        }
+        assert_eq!(
+            strings(&plugins_of(&d, locs[1])[1].fields["set_headers"]),
+            vec![
+                "access-control-allow-methods:$http_access_control_request_method",
+                "access-control-allow-headers:$http_access_control_request_headers",
+            ]
+        );
+        assert_eq!(
+            strings(&plugins_of(&d, locs[4])[1].fields["remove_headers"]),
+            vec![
+                "access-control-allow-methods",
+                "access-control-allow-headers"
+            ]
+        );
+    }
+
+    #[test]
+    fn cors_variants_are_not_isolation_copies() {
+        // A listener without hostname next to one for a.example.com: the 404 copy on
+        // a.example.com is one location, the CORS variants are not repeated there.
+        let d = World::new()
+            .gw(gateway(
+                "ns",
+                "gw",
+                0,
+                json!([
+                    http_listener("any", 80, None),
+                    http_listener("a", 80, Some("a.example.com"))
+                ]),
+            ))
+            .rt(route(
+                "ns",
+                "r",
+                0,
+                json!({"parentRefs": [{"name": "gw", "sectionName": "any"}], "rules": [{
+                    "filters": [{"type": "CORS", "cors": {"allowOrigins": ["*"],
+                        "allowMethods": ["*"], "allowCredentials": true}}],
+                    "backendRefs": [backend("web", 80)]}]}),
+            ))
+            .run();
+        let locs: Vec<_> = d.locations.values().collect();
+        let isolation = locs.iter().filter(|l| l.host.is_some()).count();
+        let served = locs.iter().filter(|l| l.host.is_none()).count();
+        assert_eq!((isolation, served), (1, 2), "{locs:#?}");
     }
 
     /// A route in `ns` with one rule: `filters` and the backend `web`.

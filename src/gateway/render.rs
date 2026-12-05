@@ -1516,7 +1516,7 @@ global_certificates = true
             "maxAge": 3600,
         }))
         .unwrap();
-        let (name, plugin) = cors_plugin(&cors).unwrap().unwrap();
+        let (name, plugin) = cors_plugin(&cors).unwrap().unwrap().plugin;
         let out = render_plugin(&name, &plugin);
         let conf = parse::<CorsConf>(&out, "plugins").remove(&name).unwrap();
         assert_eq!(conf.category, "cors");

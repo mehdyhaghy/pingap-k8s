@@ -468,9 +468,17 @@ Details and limits:
   `Accepted=False` (`UnsupportedValue`), since Pingap retries at once.
 - **Mirrors** go to the Service's cluster DNS name (bodies up to 1 MiB; several per rule;
   `percent` and `fraction` honored).
-- **CORS** with `allowCredentials`: a `*` in `allowMethods` becomes the full method list, and a
-  `*` in `allowHeaders` or `exposeHeaders` drops the rule. `HTTPRouteCORS` is therefore not
-  claimed as a supported feature.
+- **CORS** becomes Pingap's `cors` plugin (`allow_origins`, so `Access-Control-Allow-Origin` is
+  the request's own origin, never `*`). An origin like `https://*.example.com` matches any number
+  of labels in place of the `*`; a missing port and the default port of the scheme are the same.
+  A preflight is answered with 204 by Pingap, without CORS headers for an origin that is not
+  allowed. `maxAge` defaults to 5 seconds. With `allowCredentials`, a `*` in `allowMethods` or
+  `allowHeaders` echoes the preflight's `Access-Control-Request-Method` / `-Headers`: the rule's
+  locations come in variants that require those request headers (`match_headers` without a
+  value), each with a `response_headers` plugin that copies them; a request without them gets
+  no `Access-Control-Allow-Methods` / `-Headers`. A `*` in `exposeHeaders` with
+  `allowCredentials` sends no `Access-Control-Expose-Headers`, so only the CORS-safelisted
+  response headers are exposed.
 - **h2c backends**: HTTPRoute backends whose Service port has the `appProtocol`
   `kubernetes.io/h2c` (or `grpc`) are reached over HTTP/2 cleartext, up to 100 streams per
   connection (see [GRPCRoute](#grpcroute)).
@@ -841,7 +849,8 @@ ignored.
 `GatewayStaticAddresses`, `HTTPRoute`,
 `HTTPRoute303RedirectStatusCode`, `HTTPRoute307RedirectStatusCode`,
 `HTTPRoute308RedirectStatusCode`, `HTTPRouteBackendProtocolH2C`, `HTTPRouteBackendURLRewrite`,
-`HTTPRouteBackendProtocolWebSocket`, `HTTPRouteBackendTimeout`, `HTTPRouteHostRewrite`,
+`HTTPRouteBackendProtocolWebSocket`, `HTTPRouteBackendTimeout`, `HTTPRouteCORS`,
+`HTTPRouteHostRewrite`,
 `HTTPRouteNamedRouteRule`, `HTTPRouteParentRefPort`, `HTTPRoutePathRedirect`,
 `HTTPRoutePathRewrite`, `HTTPRoutePortRedirect`, `HTTPRouteQueryParamMatching`,
 `HTTPRouteRequestMirror`, `HTTPRouteRequestMultipleMirrors`,

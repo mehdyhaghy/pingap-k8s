@@ -1,4 +1,4 @@
-//! The end-to-end tests 19–32 and 34–42 of the Gateway API provider, one test function each.
+//! The end-to-end tests 19–32 and 34–43 of the Gateway API provider, one test function each.
 //! Tests 36, 37 and 40 (certificates from cert-manager) skip unless scripts/e2e-up.sh installed
 //! cert-manager (`E2E_CERT_MANAGER=1`). Test 38 restarts the Pingap pods onto a generated
 //! server; test 39 swaps in the Experimental-channel HTTPRoute CRD and restores the
@@ -492,6 +492,18 @@ impl Front {
         path: &str,
         headers: &[&str],
     ) -> anyhow::Result<Resp> {
+        self.request("GET", port, host, path, headers).await
+    }
+
+    /// [`Front::get`] with another method (no body).
+    async fn request(
+        &self,
+        method: &str,
+        port: u16,
+        host: &str,
+        path: &str,
+        headers: &[&str],
+    ) -> anyhow::Result<Resp> {
         let mut cmd: Vec<String> = [
             "curl",
             "-s",
@@ -501,6 +513,8 @@ impl Front {
             "5",
             "-w",
             "\n%{http_code}",
+            "-X",
+            method,
             "--resolve",
         ]
         .iter()
@@ -4229,6 +4243,239 @@ async fn e2e_42_tls_and_tcp_routes() {
         })
         .await
         .unwrap();
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------
+// 43. CORS filter
+// ---------------------------------------------------------------------------------------
+
+/// Route `t43` (backend httpbin) has two CORS rules. `/anything/c1` lets in
+/// `https://www.foo.com` and `https://*.bar.com` with credentials and fixed lists; a
+/// preflight from an origin that matches gets a 204 with the request's origin and the
+/// lists, one from another origin a 204 without `Access-Control-Allow-Origin`, and a GET
+/// reaches httpbin with the origin in the answer. `/anything/c2` allows every origin,
+/// method and header with credentials: the preflight answer echoes the requested method
+/// and headers, never `*`, and a GET without a preflight header gets no
+/// `Access-Control-Allow-Methods`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_43_cors() {
+    const T: &str = "e2e_43";
+    let Some(env) = Env::setup("e2e_43_cors").await else {
+        return;
+    };
+    let ns = env.app_namespace.clone();
+    let host = "t43.example.com";
+    let objs = [obj(GATEWAYS, &ns, "t43"), obj(ROUTES, &ns, "t43")];
+    ready(&env).await;
+    with_objects(&env, &objs, async {
+        let httpbin = json!([backend("httpbin", None)]);
+        let rules = json!([
+            { "matches": [prefix("/anything/c1")],
+              "filters": [{ "type": "CORS", "cors": {
+                  "allowOrigins": ["https://www.foo.com", "https://*.bar.com"],
+                  "allowMethods": ["GET", "OPTIONS"],
+                  "allowHeaders": ["x-header-1", "x-header-2"],
+                  "exposeHeaders": ["x-header-3"],
+                  "allowCredentials": true,
+                  "maxAge": 3600 } }],
+              "backendRefs": httpbin },
+            { "matches": [prefix("/anything/c2")],
+              "filters": [{ "type": "CORS", "cors": {
+                  "allowOrigins": ["*"],
+                  "allowMethods": ["*"],
+                  "allowHeaders": ["*"],
+                  "allowCredentials": true } }],
+              "backendRefs": httpbin },
+        ]);
+        apply(
+            &env,
+            &list(vec![
+                gateway(&ns, "t43", vec![http_listener("http", host)]),
+                route(&ns, "t43", json!([{ "name": "t43" }]), &[host], rules),
+            ]),
+        )
+        .await
+        .unwrap();
+        let r = wait_route(
+            &env,
+            &ns,
+            "t43",
+            "t43",
+            &[
+                ("Accepted", "True", "Accepted"),
+                ("ResolvedRefs", "True", "ResolvedRefs"),
+            ],
+        )
+        .await;
+        let parent = our_parent(&r, "t43").unwrap();
+        assert!(
+            cond(&parent["conditions"], "PartiallyInvalid").is_none(),
+            "{}",
+            show(&parent["conditions"])
+        );
+        let front = Front::new(&env).await.unwrap();
+        let options = |path: &'static str, headers: &'static [&'static str]| {
+            let front = &front;
+            async move {
+                front
+                    .request("OPTIONS", HTTP_PORT, host, path, headers)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Fixed lists, an origin matched by the wildcard (two labels in place of `*`).
+        let preflight = [
+            "Origin: https://xpto.www.bar.com",
+            "Access-Control-Request-Method: GET",
+            "Access-Control-Request-Headers: x-header-1",
+        ];
+        let r = wait_for("CORS preflight answered", TRAFFIC_WAIT, POLL, || async {
+            let r = front
+                .request("OPTIONS", HTTP_PORT, host, "/anything/c1", &preflight)
+                .await?;
+            if r.status == 204 && r.header("Access-Control-Allow-Origin").is_some() {
+                Ok(Some(r))
+            } else {
+                anyhow::bail!("last response: {} {:?}", r.short(), r.headers)
+            }
+        })
+        .await
+        .unwrap();
+        println!("[{T}] preflight c1: {} {:?}", r.status, r.headers);
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            Some("https://xpto.www.bar.com")
+        );
+        assert_eq!(
+            r.header("Access-Control-Allow-Methods"),
+            Some("GET, OPTIONS")
+        );
+        assert_eq!(
+            r.header("Access-Control-Allow-Headers"),
+            Some("x-header-1, x-header-2")
+        );
+        assert_eq!(
+            r.header("Access-Control-Expose-Headers"),
+            Some("x-header-3")
+        );
+        assert_eq!(r.header("Access-Control-Max-Age"), Some("3600"));
+        assert_eq!(r.header("Access-Control-Allow-Credentials"), Some("true"));
+
+        // An origin that is not allowed: a 204 without CORS headers.
+        let r = options(
+            "/anything/c1",
+            &[
+                "Origin: https://foobar.com",
+                "Access-Control-Request-Method: GET",
+            ],
+        )
+        .await;
+        println!(
+            "[{T}] preflight c1 from foobar.com: {} {:?}",
+            r.status, r.headers
+        );
+        assert_eq!(r.status, 204, "{}", r.short());
+        assert_eq!(r.header("Access-Control-Allow-Origin"), None);
+
+        // A request reaches httpbin and gets the origin back.
+        let r = front
+            .get(
+                HTTP_PORT,
+                host,
+                "/anything/c1",
+                &["Origin: https://www.foo.com"],
+            )
+            .await
+            .unwrap();
+        println!(
+            "[{T}] GET c1: {} {:?}",
+            r.status,
+            r.header("Access-Control-Allow-Origin")
+        );
+        assert_eq!(r.status, 200, "{}", r.short());
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            Some("https://www.foo.com")
+        );
+        assert_eq!(r.header("Access-Control-Allow-Credentials"), Some("true"));
+        let r = front
+            .get(
+                HTTP_PORT,
+                host,
+                "/anything/c1",
+                &["Origin: https://foobar.com"],
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200, "{}", r.short());
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            None,
+            "{:?}",
+            r.headers
+        );
+
+        // Wildcards with credentials: the method and headers of the preflight are echoed.
+        let r = options(
+            "/anything/c2",
+            &[
+                "Origin: https://other.foo.com",
+                "Access-Control-Request-Method: PUT",
+                "Access-Control-Request-Headers: x-header-1, x-header-2",
+            ],
+        )
+        .await;
+        println!("[{T}] preflight c2: {} {:?}", r.status, r.headers);
+        assert_eq!(r.status, 204, "{}", r.short());
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            Some("https://other.foo.com")
+        );
+        assert_eq!(r.header("Access-Control-Allow-Methods"), Some("PUT"));
+        assert_eq!(
+            r.header("Access-Control-Allow-Headers"),
+            Some("x-header-1, x-header-2")
+        );
+        assert_eq!(r.header("Access-Control-Allow-Credentials"), Some("true"));
+        assert_eq!(r.header("Access-Control-Max-Age"), Some("5"));
+
+        let r = options(
+            "/anything/c2",
+            &[
+                "Origin: https://other.foo.com",
+                "Access-Control-Request-Method: DELETE",
+            ],
+        )
+        .await;
+        println!(
+            "[{T}] preflight c2 without request headers: {} {:?}",
+            r.status, r.headers
+        );
+        assert_eq!(r.status, 204, "{}", r.short());
+        assert_eq!(r.header("Access-Control-Allow-Methods"), Some("DELETE"));
+        assert_eq!(r.header("Access-Control-Allow-Headers"), None);
+
+        let r = front
+            .get(
+                HTTP_PORT,
+                host,
+                "/anything/c2",
+                &["Origin: https://other.foo.com"],
+            )
+            .await
+            .unwrap();
+        println!("[{T}] GET c2: {} {:?}", r.status, r.headers);
+        assert_eq!(r.status, 200, "{}", r.short());
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            Some("https://other.foo.com")
+        );
+        assert_eq!(r.header("Access-Control-Allow-Credentials"), Some("true"));
+        assert_eq!(r.header("Access-Control-Allow-Methods"), None);
+        assert_eq!(r.header("Access-Control-Allow-Headers"), None);
     })
     .await;
 }

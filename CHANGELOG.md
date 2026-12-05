@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Gateway API: `HTTPRouteCORS` is a supported feature. With `allowCredentials`, a `*` in
+  `allowMethods` or `allowHeaders` no longer becomes the full method list or drops the rule:
+  the preflight answer echoes the requested method and headers (location variants with a
+  `response_headers` plugin). A `*` in `exposeHeaders` with `allowCredentials` sends no
+  `Access-Control-Expose-Headers` instead of dropping the rule.
 - Gateway API: a server group takes `server_ports` like the shared servers, so a group can
   serve TLS Passthrough and HTTPS listeners on one port; in the chart, a group port with
   `streamPort` seeds the stream, its fallback upstream and the HTTPS server behind it
