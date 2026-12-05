@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "kubectl plugin for pingap-k8s: shows what the controller wrote to Pingap, per upstream"
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/mehdyhaghy/pingap-k8s"
 readme = "README.md"
 keywords = ["kubernetes", "kubectl", "kubectl-plugin", "pingap"]
 categories = ["command-line-utilities"]
