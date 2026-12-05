@@ -114,6 +114,15 @@ rules:
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["gatewayclasses/status", "gateways/status", "listenersets/status", "httproutes/status", "grpcroutes/status", "backendtlspolicies/status"]
     verbs: ["patch"]
+  {{- if .Values.gateway.l4Routes }}
+  # gateway.l4Routes: TLSRoutes and TCPRoutes.
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["tlsroutes", "tcproutes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["tlsroutes/status", "tcproutes/status"]
+    verbs: ["patch"]
+  {{- end }}
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["list", "watch"]

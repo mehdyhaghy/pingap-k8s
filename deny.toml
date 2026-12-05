@@ -33,6 +33,11 @@ exceptions = [
   # proc macros at build time, not part of the binaries. Also allowed by
   # kube-rs, a CNCF project.
   { allow = ["Unicode-3.0"], crate = "unicode-ident" },
+  # Apache-2.0 with the LLVM exception, which only adds permissions. A build
+  # dependency of psm (kube-client -> jsonpath-rust -> pest -> pest_stack_guard
+  # -> psm): it runs in psm's build script and is not part of the binaries. Also
+  # allowed by kube-rs, a CNCF project.
+  { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "ar_archive_writer" },
 ]
 
 [licenses.private]

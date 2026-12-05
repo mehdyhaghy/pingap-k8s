@@ -110,7 +110,7 @@ The chart validates values against `values.schema.json` (unknown keys are reject
 |---|---|
 | ServiceAccount | used only by the controller |
 | Role + RoleBinding **per namespace** | `get/list/watch` on `services` and `endpointslices`. Namespaces come from `rbac.namespaces`, `gateway.namespaces` (with `gateway.enabled`) and every namespace in `config.upstreams` (`rbac.fromConfig: true`). With `events.enabled`, also `create/patch` on `events.k8s.io` `events` there and in the release namespace. With `gateway.enabled`, also `get/list/watch` on `secrets` (listener certificates, limited by `gateway.secretNames`) and `configmaps` (BackendTLSPolicy CA bundles, limited by `gateway.configMapNames`) in `gateway.namespaces`. |
-| ClusterRole + ClusterRoleBinding | only with `gateway.enabled`: `get/list/watch` on `gatewayclasses`, `gateways`, `listenersets`, `httproutes`, `grpcroutes`, `referencegrants` and `backendtlspolicies`; `patch` on the `/status` of all of them but `referencegrants`; `list/watch` on `namespaces`. Nothing else. |
+| ClusterRole + ClusterRoleBinding | only with `gateway.enabled`: `get/list/watch` on `gatewayclasses`, `gateways`, `listenersets`, `httproutes`, `grpcroutes`, `referencegrants` and `backendtlspolicies` (with `gateway.l4Routes` also `tlsroutes` and `tcproutes`); `patch` on the `/status` of all of them but `referencegrants`; `list/watch` on `namespaces`. Nothing else. |
 | GatewayClass | only with `gateway.enabled` (`gateway.className`, default `pingap`) |
 | ConfigMap | the controller config, rendered as TOML from `config` (or a Secret with `config.useSecret: true`) |
 | Deployment | 2 replicas, non-root, read-only root filesystem, all capabilities dropped, probes on `/healthz` and `/readyz` |
@@ -141,6 +141,7 @@ Key chart values (see [`values.yaml`](charts/pingap-k8s/values.yaml) for all of 
 | `networkPolicy.metricsFrom` | `[]` | NetworkPolicy `from` peers allowed to scrape `/metrics` (closed by default) |
 | `gateway.enabled` | `false` | [Gateway API provider](#gateway-api) |
 | `etcd.deploy` / `pingap.deploy` | `false` / `false` | bundled etcd / quickstart Pingap (below) |
+| `pingap.health.enabled` | `false` | quickstart Pingap readiness from its `health` plugin, 503 while draining ([below](#quickstart-everything-in-one-install)) |
 
 #### Bundled etcd (`etcd.deploy: true`)
 
@@ -228,6 +229,16 @@ Each response comes from the next pod (round robin). After
   nodes, a PodDisruptionBudget from 2 replicas. On deletion a 15 s `preStop` sleep, then a
   graceful shutdown (seeded `grace_period = "30s"`, `graceful_shutdown_timeout = "10s"`) within
   `terminationGracePeriodSeconds: 60`. Keep that sum below the grace period if you change them.
+- Draining in Pingap instead (`pingap.health.enabled`, opt-in): the seed adds a server
+  `pingap-k8s-readiness` on port 6190 (`pingap.health.port`), whose `health` plugin answers the
+  readiness probe (`GET /ready`): 200 while Pingap serves, 503 from SIGTERM on. Only the kubelet
+  probes it; no Service has the port and the NetworkPolicy does not open it. Pair it with
+  `pingap.preStopSleepSeconds: 0` and `shutdown_drain_delay = "15s"` in the seed `[basic]`:
+  Pingap then fails readiness at once and keeps listening for 15 s, so load balancers that check
+  the pods stop sending first. The total stays 55 s. On an existing install, add the four
+  `pingap-k8s-readiness` entries (server, location, plugin, transparent upstream; see
+  `helm template` of the seed ConfigMap) in the admin UI first, or the new pods never get
+  Ready; `shutdown_drain_delay` applies without a restart. Keep Gateway listeners off that port.
 - The admin UI (`[::]:3018`) has a `ClusterIP`-only Service. Open it with `kubectl pingap admin`
   ([kubectl plugin](#kubectl-plugin)) or by hand (user `admin`):
 
@@ -320,6 +331,9 @@ drain_terminating = true # every [defaults] key but resync can be set per upstre
 | `gateway.max_txn_ops` | `64` | operations per etcd transaction of the Gateway writer (2 to 1024; keep it below etcd's `--max-txn-ops`, 128 by default) |
 | `gateway.session_persistence` | `false` | honor the Experimental-channel `sessionPersistence` of route rules ([Session persistence](#session-persistence)) |
 | `gateway.generate_servers` | off | `[gateway.generate_servers]` with `enabled`, `listen` (`[::]`), `exclude_ports`, `pingap_namespace` (the controller's namespace) and `pingap_selector` (required): [generated servers](#generated-servers) |
+| `gateway.l4_routes` | `false` | TLS and TCP listeners, TLSRoutes and TCPRoutes on Pingap streams ([TLSRoute and TCPRoute](#tlsroute-and-tcproute)). Changing it needs a controller restart |
+| `gateway.streams` | `[]` | shared Pingap streams TLS and TCP listeners may be mapped onto; empty: every stored stream not in a group. A `[[gateway.groups]]` entry takes `streams` too |
+| `gateway.serverPorts` | `[]` | `[{ port, targetPort }]`: the shared Pingap server on `targetPort` serves the HTTP and HTTPS listeners on `port` ([TLS Passthrough and HTTPS on one port](#tls-passthrough-and-https-on-one-port)); config `server_ports = ["443:10443"]` |
 
 - `<name>` is the Pingap upstream name (`[A-Za-z0-9_-]+`). `<port>` is a Service port **name** or
   **number** (the `port` field, not `targetPort`) and is required. `weight` is a positive integer,
@@ -339,6 +353,9 @@ drain_terminating = true # every [defaults] key but resync can be set per upstre
   namespace can then point the upstream at any host.**
 - HTTP/2 to the backends: an upstream gets `alpn = "H2"` (h2c) when every Service port it uses
   has the `appProtocol` `kubernetes.io/h2c` or `grpc`. An `alpn` already set is never changed.
+  Pingap 0.17.0 then sends up to 100 concurrent requests over one backend connection instead of
+  Pingora's default of 1. The controller never writes `max_h2_streams`: for a backend that needs
+  one stream per connection, set `max_h2_streams = 1` on the upstream yourself; it is kept.
 
 Command line flags: `--config <path>` (env `PINGAP_K8S_CONFIG`, default
 `/etc/pingap-k8s/config/config.toml`), `--log-format text|json` and `--check`. The log filter comes
@@ -354,8 +371,9 @@ docker run --rm -v "$PWD/config.toml:/config.toml:ro" ghcr.io/mehdyhaghy/pingap-
 
 ## Pingap side
 
-- Tested with Pingap 0.16.2 (the quickstart default). The controller version tells you the
-  Pingap version it was tested with: `0.16.2x` means Pingap 0.16.2
+- Tested with Pingap 0.17.0 (the quickstart default). The controller version tells you the
+  Pingap version it was tested with: the patch divided by ten is the Pingap patch, so `0.17.0`
+  to `0.17.9` mean Pingap 0.17.0 and `0.16.2x` means Pingap 0.16.2
   (see [CONTRIBUTING.md](CONTRIBUTING.md#releasing)).
 - Create each owned upstream once, in the admin UI or by hand, with the fields you want (health
   check, timeouts, algorithm). Leave `discovery` empty (static). Or let the controller create a
@@ -430,7 +448,7 @@ Conformance (v1.7.0): GATEWAY-HTTP core 40/40 and extended 46/46; GATEWAY-GRPC c
 | `RequestHeaderModifier`, `ResponseHeaderModifier` | `request_headers` / `response_headers` plugins (Host goes to `proxy_set_headers`) |
 | `RequestRedirect`, `URLRewrite` | the `redirect` plugin; the location `rewrite` and `proxy_set_headers` |
 | `CORS`, `RequestMirror` | the `cors` plugin; one `mirror` plugin per filter |
-| `retry`, `timeouts` | location `max_retries`; connect, read and write timeouts |
+| `retry`, `timeouts` | location `max_retries` and `retry_status_codes`; connect, read and write timeouts |
 | status | `Accepted`, `Programmed`, `ResolvedRefs`, listener and route parent conditions, written by the leader. Conditions of other controllers are kept. |
 
 Details and limits:
@@ -438,8 +456,14 @@ Details and limits:
 - **Timeouts** (`request`, `backendRequest`) apply per read and write, not to the whole
   exchange: a backend that does not start to answer in time gets a 504, one that sends its body
   slowly does not. `0s` becomes the longest Gateway API duration.
-- **Retries**: `attempts` retries connection failures only, each to another backend.
-  `retry.codes` drops the rule (Pingap never retries on a status); `retry.backoff` makes the route
+- **Retries**: `attempts` (default 1, `0` disables) retries connection failures and, with
+  `retry.codes` (any of 400-599), responses with one of those statuses (location
+  `retry_status_codes`, Pingap 0.17.0), each to another backend where there is one. Both kinds
+  share `attempts`. Pingap retries on a status only idempotent requests (GET, HEAD, PUT, DELETE,
+  OPTIONS, TRACE) whose body fits Pingora's 64 KiB retry buffer; a POST or PATCH gets the
+  backend's response as it is. The `request` timeout only stops new retries from starting, so a
+  retry that runs past it ends with the backend's status, not a 504; `HTTPRouteRetryCodes` is
+  therefore not claimed as a supported feature. `retry.backoff` makes the route
   `Accepted=False` (`UnsupportedValue`), since Pingap retries at once.
 - **Mirrors** go to the Service's cluster DNS name (bodies up to 1 MiB; several per rule;
   `percent` and `fraction` honored).
@@ -447,7 +471,8 @@ Details and limits:
   `*` in `allowHeaders` or `exposeHeaders` drops the rule. `HTTPRouteCORS` is therefore not
   claimed as a supported feature.
 - **h2c backends**: HTTPRoute backends whose Service port has the `appProtocol`
-  `kubernetes.io/h2c` (or `grpc`) are reached over HTTP/2 cleartext.
+  `kubernetes.io/h2c` (or `grpc`) are reached over HTTP/2 cleartext, up to 100 streams per
+  connection (see [GRPCRoute](#grpcroute)).
 - **Filters on backendRefs** (RequestHeaderModifier, ResponseHeaderModifier, URLRewrite) work
   when every weighted backendRef of the rule has the same ones, e.g. a single backend: the
   backends of a rule share one Pingap location. Different filters per backend drop the rule.
@@ -467,6 +492,12 @@ Details and limits:
   matches are `Exact` only. Filters: `RequestHeaderModifier`, `ResponseHeaderModifier`.
   Weighted and cross-namespace backends (ReferenceGrant from GRPCRoute) work as for HTTPRoutes.
 - Backends are reached over HTTP/2: h2c, or TLS with ALPN `h2` under a BackendTLSPolicy.
+- **HTTP/2 streams**: with `max_h2_streams` unset, Pingap 0.17.0 sends up to 100 concurrent
+  requests over one backend connection instead of Pingora's default of 1. The controller never
+  writes it. For a backend that needs one stream per connection, add `max_h2_streams = 1` to the
+  generated `k8s-` upstream of a pod backend (admin UI or etcd); Pingap applies it on reload and
+  the controller keeps it while the upstream exists. The upstream of an `ExternalName` backend is
+  rewritten by the controller, so the setting does not stay there.
 - A listener accepts GRPCRoutes only when every Pingap server it maps to sets
   `enabled_h2 = true` (add it yourself to hand-made servers; generated servers have it).
 - An HTTPRoute and a GRPCRoute with intersecting hostnames on one listener are not mixed: the
@@ -523,6 +554,9 @@ listener port of the shared servers that no Pingap server listens on gets one:
 |---|---|
 | HTTP on port N | `k8s-http-N`: `addr = "[::]:N"`, `enabled_h2 = true` (h2c, for GRPCRoutes) |
 | HTTPS on port N | `k8s-https-N`: the same plus `global_certificates = true` and `strict_sni = true` |
+| TLS Passthrough on port N (`l4_routes`) | stream `k8s-tls-N`: `addr = "[::]:N"` |
+| TLS Terminate on port N (`l4_routes`) | stream `k8s-tls-N`: the same plus `global_certificates = true` |
+| TCP on port N (`l4_routes`) | stream `k8s-tcp-N`: `addr = "[::]:N"` |
 
 - The server is written with the listener's locations, and deleted once no listener needs
   it. Pingap keeps listening on a deleted server until it restarts.
@@ -532,7 +566,7 @@ listener port of the shared servers that no Pingap server listens on gets one:
   reports `Programmed=False` with reason `Pending`. Restart Pingap to program it
   (`kubectl -n pingap-k8s rollout restart deployment/pingap-k8s-pingap`). The time is
   compared with the nodes' clocks, so keep them in sync (NTP).
-- Never generated: ports a hand-made server listens on (in any group, with either TLS
+- Never generated: ports a hand-made server or stream listens on (in any group, with either TLS
   setting), `exclude_ports` (the chart adds the quickstart admin port) and listeners of
   Gateways in a [server group](#server-groups). When listeners want a port both with and
   without TLS, the oldest Gateway decides and the other listener gets `PortUnavailable`.
@@ -550,6 +584,105 @@ gateway:
     enabled: true
     ports: [8443]   # quickstart Pingap: open these listener ports
 ```
+
+### TLSRoute and TCPRoute
+
+Pingap 0.17.0 added Layer 4 listeners, `[streams.*]`, next to its HTTP servers. With
+`gateway.l4_routes = true` (chart: `gateway.l4Routes`, which also grants read and status patch
+on `tlsroutes` and `tcproutes`), the controller programs them from TLS and TCP listeners:
+
+| Listener | Pingap stream on its port | Routes |
+|---|---|---|
+| `protocol: TLS`, `tls.mode: Passthrough` | a stream without `global_certificates` | TLSRoute hostnames become `sni_routes` entries; the TLS bytes go to the backends as they are |
+| `protocol: TLS`, `tls.mode: Terminate` | a stream with `global_certificates = true` | the same, after Pingap ends TLS with the listener's `certificateRefs` (written as `[certificates.*]` like for HTTPS) |
+| `protocol: TCP` | any stream | one TCPRoute becomes the stream's `upstream` |
+
+- A listener maps onto the stored streams of its group (`gateway.streams`, or the group's
+  `streams`) by port, and for TLS by `global_certificates`; with no such stream it gets
+  `Accepted=False` (`PortUnavailable`) unless [generated servers](#generated-servers) are on.
+- Each route rule's `backendRefs` become one upstream with the same name scheme and weights as
+  for HTTPRoutes; Pingap dials them over plain TCP. A backend that is not valid (missing
+  Service, cross-namespace without a ReferenceGrant from `TLSRoute` or `TCPRoute`, weight 0) is
+  dropped and the others take its share; with none left the hostname or stream goes to
+  `k8s-stream-reject` (`127.0.0.1:1`), which refuses the connection.
+- Hostnames: a TLSRoute hostname must match the listener hostname, like for HTTPRoutes.
+  `*.example.com` matches any depth of subdomain in Pingap. When two TLSRoutes want the same
+  hostname, the older route wins.
+- A TCP listener accepts every TCPRoute it allows (all count in `attachedRoutes`), but its
+  stream forwards to the oldest route's backends only, as the Gateway API resolves such
+  conflicts.
+- The controller edits only the entries it owns: `sni_routes` entries whose upstream starts with
+  `k8s-`, and `upstream` when a TCP listener uses the stream. Hand-made `sni_routes` entries
+  stay and win over a route with the same hostname; a hand-made `upstream` stays as the
+  fallback of a TLS stream. A stream with nothing else to forward to gets `k8s-stream-reject`,
+  since Pingap needs a target in every stream.
+- Target changes reload without a restart (`--autoreload`). Adding or removing a stream, or
+  changing its `addr` or TLS settings, needs a Pingap restart, as for servers.
+
+```toml
+# Hand-made streams for an existing Pingap (restart Pingap after adding them):
+[streams.tls]
+addr = "[::]:8443"
+upstream = "k8s-stream-reject"
+
+[streams.db]
+addr = "[::]:5432"
+upstream = "k8s-stream-reject"
+```
+
+Not supported: UDPRoute (Pingap has no UDP listeners), `TLSRouteModeMixed` (a Pingap stream
+either ends TLS or not), client certificate validation (`frontendValidation`) on TLS
+listeners, BackendTLSPolicy and `appProtocol` for TLSRoute and TCPRoute backends (the bytes are
+forwarded as they are). A TLS listener in `Terminate` mode and one in `Passthrough` mode on the
+same port of one Gateway both get `Accepted=False` with `ProtocolConflict`.
+
+Gateways on the same servers share a stream per port: their TLSRoute hostnames are merged into
+its `sni_routes`, so a `*.com` route of one Gateway also takes `other.com` connections sent to
+another. Give a Gateway that must not share hostnames a [server group](#server-groups) with
+streams of its own.
+
+#### TLS Passthrough and HTTPS on one port
+
+Pingap cannot bind a stream and a server to the same port. To serve TLS Passthrough and HTTPS
+listeners on one port (443) through the shared servers, put a stream on the port and the HTTPS
+server on an internal port, and map the listener port to it with `server_ports`: the stream
+sends the TLSRoute hostnames on as they are (`sni_routes`) and every other connection to its
+hand-made fallback `upstream`, the HTTPS server, which ends TLS as usual.
+
+```toml
+# Pingap (restart Pingap after adding them):
+[basic]
+trusted_proxies = ["127.0.0.1"]
+
+[streams.gw-443]
+addr = "[::]:443"
+upstream = "gw-443-https"
+
+[upstreams.gw-443-https]
+addrs = ["127.0.0.1:10443"]
+send_proxy_protocol = "v2"   # the HTTPS server sees the client address
+
+[servers.gw-443]
+addr = "127.0.0.1:10443"
+global_certificates = true
+strict_sni = true
+proxy_protocol = true
+
+# Controller:
+[gateway]
+l4_routes = true
+server_ports = ["443:10443"]
+```
+
+- `server_ports` applies to HTTP and HTTPS listeners of the shared servers; TLS and TCP
+  listeners stay on the stream of their own port. In a server group, `ports` maps the
+  Service port to the server instead.
+- Set `send_proxy_protocol` on the fallback upstream, not on the stream: on the stream, the
+  TLS Passthrough backends would get the PROXY protocol header too.
+- A hostname in `sni_routes` is passed through even when an HTTPS listener has it too: give
+  the TLS and HTTPS listeners different hostnames.
+- A Gateway with both an HTTPS and a TLS listener on the port gets `ProtocolConflict` on them;
+  put them on different Gateways.
 
 ### Session persistence
 
@@ -690,12 +823,13 @@ ignored.
 `HTTPRouteRequestMirror`, `HTTPRouteRequestMultipleMirrors`,
 `HTTPRouteRequestPercentageMirror`, `HTTPRouteRequestTimeout`,
 `HTTPRouteResponseHeaderModification`, `HTTPRouteRetryConnectionError`,
-`HTTPRouteSchemeRedirect`, `ListenerSet`, `ReferenceGrant`.
+`HTTPRouteSchemeRedirect`, `ListenerSet`, `ReferenceGrant`, and with `gateway.l4_routes`
+also `TCPRoute`, `TLSRoute` and `TLSRouteModeTerminate`.
 
-Not supported: TCPRoute, UDPRoute and TLSRoute (passthrough and terminate; Pingap 0.16.2 is an
-HTTP-only L7 proxy, and L4 was declined upstream in
-[vicanso/pingap#159](https://github.com/vicanso/pingap/issues/159)), method matching and regex
-header or query matches, `HTTPRouteRetryCodes`, retry backoff, BackendTLSPolicy SAN validation,
+Not supported: UDPRoute, `TLSRouteModeMixed` (see [TLSRoute and TCPRoute](#tlsroute-and-tcproute)),
+method matching and regex header or query matches, `HTTPRouteRetryCodes` (retry codes work, but
+the request timeout does not bound the retries; see Retries above), retry backoff,
+BackendTLSPolicy SAN validation,
 filters that differ between the weighted backendRefs of a rule, and session persistence other
 than session cookies (see [Session persistence](#session-persistence); it has no supported
 feature name in v1.7.0).
@@ -748,8 +882,10 @@ Traffic is not interrupted by any of these:
   etcd. A stopping leader resigns and revokes its lease, so a standby takes over at once and
   resyncs every upstream (with `replicaCount: 1`, after the new pod's startup).
 - **Changing the controller config**: reloaded live, see [Helm](#helm).
-- **Upgrading the quickstart Pingap**: rolling update with surge, a 15 s `preStop`, then
-  pingora's graceful shutdown. Changing Pingap `servers` or `[basic]` needs a Pingap restart.
+- **Upgrading the quickstart Pingap**: rolling update with surge, a 15 s `preStop` (or
+  Pingap's own drain with `pingap.health.enabled`, see
+  [Quickstart](#quickstart-everything-in-one-install)), then pingora's graceful shutdown.
+  Changing Pingap `servers` or most of `[basic]` needs a Pingap restart.
 - **Application rollouts**: terminating pods leave `addrs` at once and a single draining pod is
   kept until its replacement is Ready; the app pods need a
   [preStop delay](#graceful-shutdown-of-application-pods-prestop). The e2e suite checks for no
@@ -941,7 +1077,7 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
     etcdctl role grant-permission pingap-k8s readwrite /pingap/upstreams/ --prefix=true
     etcdctl role grant-permission pingap-k8s readwrite /pingap-k8s-election/ --prefix=true
     # With gateway.enabled, also the entries it generates:
-    for c in servers locations plugins certificates; do
+    for c in servers streams locations plugins certificates; do
       etcdctl role grant-permission pingap-k8s readwrite /pingap/$c/ --prefix=true
     done
     etcdctl user add pingap-k8s --no-password   # authenticated by the certificate CN

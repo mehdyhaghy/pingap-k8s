@@ -23,7 +23,7 @@
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] },
     "duration": {
-      "description": "A humantime duration, e.g. \"500ms\", \"5m\".",
+      "description": "A duration, e.g. \"500ms\", \"5m\", \"1h30m\".",
       "type": "string",
       "pattern": "^([0-9]+ *[a-zµ]+ *)+$"
     },
@@ -104,6 +104,20 @@
         "healthCheck": { "type": "string" },
         "maxTxnOps": { "type": "integer", "minimum": 2, "maximum": 1024 },
         "sessionPersistence": { "type": "boolean" },
+        "l4Routes": { "type": "boolean" },
+        "streams": { "$ref": "#/$defs/stringList" },
+        "serverPorts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["port", "targetPort"],
+            "properties": {
+              "port": { "$ref": "#/$defs/port" },
+              "targetPort": { "$ref": "#/$defs/port" }
+            }
+          }
+        },
         "generateServers": {
           "type": "object",
           "additionalProperties": false,
@@ -373,6 +387,15 @@
             "user": { "type": "string" },
             "password": { "type": "string" },
             "existingSecret": { "type": "string" }
+          }
+        },
+        "health": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "$ref": "#/$defs/port" },
+            "path": { "type": "string", "pattern": "^/[^\\s\"\\\\]*$" }
           }
         },
         "networkPolicy": {

@@ -88,7 +88,7 @@ kind load docker-image "$IMAGE" --name "$CLUSTER"
 # A failed import falls back to the in-cluster pull.
 if [[ "${E2E_PRELOAD:-1}" == "1" ]]; then
   platform="linux/$(docker version -f '{{.Server.Arch}}')"
-  for img in quay.io/coreos/etcd:v3.7.3 vicanso/pingap:0.16.2 \
+  for img in quay.io/coreos/etcd:v3.7.3 vicanso/pingap:0.17.0 \
       registry.k8s.io/e2e-test-images/agnhost:2.66.1 jmalloc/echo-server:v0.3.7 \
       fortio/fortio:1.75.3 ghcr.io/stefanprodan/podinfo:6.15.0 \
       mccutchen/go-httpbin:2.25.0 registry.k8s.io/gateway-api/conformance/echo-basic:v0.1.0 \

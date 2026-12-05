@@ -108,6 +108,9 @@ impl World {
             gateways: &self.gateways,
             routes: &self.routes,
             grpc_routes: &self.grpc_routes,
+            // TLSRoutes and TCPRoutes are not fuzzed (`l4_routes` is off).
+            tls_routes: &[],
+            tcp_routes: &[],
             listener_sets: &self.listener_sets,
             grants: &self.grants,
             namespaces: &self.namespaces,
@@ -116,6 +119,7 @@ impl World {
             policies: &self.policies,
             config_maps: &self.config_maps,
             servers,
+            streams: &[],
             plugins,
             options: &self.options,
         }
@@ -596,7 +600,7 @@ fn rule(u: &mut Unstructured<'_>, grpc: bool) -> Result<Value> {
                     maybe(u, |u| {
                         Ok(json!(list(u, 3, |u| pick(
                             u,
-                            &[500, 502, 503, 504, 404, 0]
+                            &[500, 502, 503, 504, 404, 429, 600, 0]
                         ))?))
                     })?,
                 );
@@ -1001,6 +1005,7 @@ fn options(u: &mut Unstructured<'_>) -> Result<TranslateOptions> {
         groups.push(GatewayGroup {
             name: "own".into(),
             servers: vec!["own".into()],
+            streams: Vec::new(),
             addresses: vec!["192.0.2.50".into()],
             ports: BTreeMap::from([(80, 10080)]),
         });
@@ -1033,6 +1038,9 @@ fn options(u: &mut Unstructured<'_>) -> Result<TranslateOptions> {
         addresses: vec!["192.0.2.1".into()],
         groups,
         session_persistence: u.arbitrary()?,
+        l4_routes: false,
+        streams: Vec::new(),
+        server_ports: BTreeMap::new(),
         generate_servers: if rarely(u, 2)? {
             Some(ServerGeneration {
                 listen: "[::]".into(),

@@ -65,7 +65,8 @@ exposure-check:
 	done; echo "exposure-check: ok"
 
 # The version is the Pingap version in the chart values plus one release digit
-# (Pingap 0.16.2: 0.16.20 to 0.16.29), the same in Cargo.toml and Chart.yaml.
+# times ten in the patch (Pingap 0.16.2: 0.16.20 to 0.16.29; Pingap 0.17.0: 0.17.0 to
+# 0.17.9), the same in Cargo.toml and Chart.yaml.
 version-check:
 	@echo "version-check: $$(scripts/check-version.sh)"
 

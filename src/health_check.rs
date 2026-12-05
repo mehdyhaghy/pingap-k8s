@@ -46,7 +46,7 @@ pub fn validate(value: &str) -> Result<(), String> {
         let invalid = |reason: &str| Err(format!("{key}={value:?} {reason}"));
         match key.as_ref() {
             "connection_timeout" | "read_timeout" | "check_frequency" => {
-                match humantime::parse_duration(&value) {
+                match crate::duration::parse(&value) {
                     Ok(d) if d.is_zero() => return invalid("must be greater than zero"),
                     Ok(_) => {}
                     Err(e) => return invalid(&format!("is not a duration: {e}")),

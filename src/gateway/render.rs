@@ -9,7 +9,7 @@
 //! and the hand-made part of the list stay as they are. Generated servers
 //! ([`render_server`]) are written whole once, then only their `locations` change.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
@@ -17,9 +17,11 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 use k8s_openapi::jiff::Timestamp;
 
 use crate::gateway::model::{
-    CertificateEntry, ExternalUpstream, GeneratedServer, LocationEntry, PluginEntry, REMARK_PREFIX,
-    RouteKey, RouteKind, SecretKey, ServerInfo, is_owned,
+    CertificateEntry, ExternalUpstream, GeneratedServer, GeneratedStream, LocationEntry,
+    PluginEntry, REMARK_PREFIX, RouteKey, RouteKind, SecretKey, ServerInfo, StreamInfo,
+    StreamTargets, is_owned,
 };
+use crate::gateway::names::REJECT_UPSTREAM;
 use crate::types::ServiceKey;
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +35,8 @@ pub enum RenderError {
     },
     #[error("servers.{0}.locations is not a list of strings")]
     InvalidLocations(String),
+    #[error("streams.{0}: upstream is not a string or sni_routes is not a table of strings")]
+    InvalidStreamTargets(String),
     #[error("upstream {name}: address {addr:?} {reason}")]
     InvalidAddress {
         name: String,
@@ -52,6 +56,8 @@ pub fn kind_route_remark(kind: RouteKind, key: &RouteKey) -> String {
     match kind {
         RouteKind::Http => route_remark(key),
         RouteKind::Grpc => format!("{REMARK_PREFIX} grpcroute {key}"),
+        RouteKind::Tls => format!("{REMARK_PREFIX} tlsroute {key}"),
+        RouteKind::Tcp => format!("{REMARK_PREFIX} tcproute {key}"),
     }
 }
 
@@ -136,9 +142,275 @@ pub fn same_server_settings(toml: &str, name: &str, server: &GeneratedServer) ->
 /// When a stored generated server was written, from its remark ([`server_remark`]);
 /// `None` when the remark is not one (edited by hand).
 pub fn server_written_at(toml: &str, name: &str) -> Option<Timestamp> {
-    let remark = entry_string(toml, "servers", name, "remark").ok()??;
+    written_at(toml, "servers", name)
+}
+
+/// When a stored generated stream was written ([`stream_remark`]), as
+/// [`server_written_at`].
+pub fn stream_written_at(toml: &str, name: &str) -> Option<Timestamp> {
+    written_at(toml, "streams", name)
+}
+
+fn written_at(toml: &str, category: &str, name: &str) -> Option<Timestamp> {
+    let remark = entry_string(toml, category, name, "remark").ok()??;
     let (_, time) = remark.rsplit_once(", written ")?;
     time.parse().ok()
+}
+
+/// `remark` of a generated stream: "pingap-k8s stream for Gateway listeners on port
+/// <port>, written <RFC 3339 time>" (see [`server_remark`]).
+pub fn stream_remark(port: u16, written: Timestamp) -> String {
+    format!(
+        "{REMARK_PREFIX} stream for Gateway listeners on port {port}, written {}",
+        written.strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+}
+
+/// `[streams.<name>]` of a generated stream: `addr` on its port, `global_certificates`
+/// for TLS termination, the targets (see [`stream_targets_after`]) and the remark with
+/// `written`.
+pub fn render_stream(
+    name: &str,
+    stream: &GeneratedStream,
+    targets: &StreamTargets,
+    written: Timestamp,
+) -> String {
+    let mut entry = Table::new();
+    entry.insert(
+        "addr",
+        toml_edit::value(format!("{}:{}", stream.listen, stream.port)),
+    );
+    if stream.terminate {
+        entry.insert("global_certificates", toml_edit::value(true));
+    }
+    let (upstream, sni_routes) = stream_targets_after(None, &BTreeMap::new(), targets);
+    if let Some(upstream) = &upstream {
+        entry.insert("upstream", toml_edit::value(upstream.as_str()));
+    }
+    entry.insert(
+        "remark",
+        toml_edit::value(stream_remark(stream.port, written).as_str()),
+    );
+    if !sni_routes.is_empty() {
+        entry.insert("sni_routes", Item::Table(sni_table(&sni_routes)));
+    }
+    document("streams", name, entry)
+}
+
+fn sni_table(routes: &BTreeMap<String, String>) -> Table {
+    let mut table = Table::new();
+    for (host, upstream) in routes {
+        table.insert(host, toml_edit::value(upstream.as_str()));
+    }
+    table
+}
+
+/// Whether a stored generated stream has the settings of `stream`: everything
+/// [`render_stream`] writes but the targets and `remark`.
+pub fn same_stream_settings(toml: &str, name: &str, stream: &GeneratedStream) -> bool {
+    let Ok(Some(mut stored)) = entry_table(toml, "streams", name) else {
+        return false;
+    };
+    let Ok(Some(mut rendered)) = entry_table(
+        &render_stream(
+            name,
+            stream,
+            &StreamTargets::default(),
+            Timestamp::UNIX_EPOCH,
+        ),
+        "streams",
+        name,
+    ) else {
+        return false;
+    };
+    for table in [&mut stored, &mut rendered] {
+        table.remove("upstream");
+        table.remove("sni_routes");
+        table.remove("remark");
+    }
+    stored == rendered
+}
+
+/// What the translation needs to know of a stored stream: the ports of its `addr` list
+/// and whether it terminates TLS (`global_certificates`). `None` when the entry does
+/// not parse or has no TCP address.
+pub fn stream_info(toml: &str, name: &str) -> Option<StreamInfo> {
+    let table = entry_table(toml, "streams", name).ok()??;
+    let addr = table.get("addr")?.as_str()?;
+    let ports: BTreeSet<u16> = addr
+        .split(',')
+        .filter(|a| !a.trim().starts_with("unix:"))
+        .filter_map(|a| a.trim().rsplit_once(':'))
+        .filter_map(|(_, port)| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .collect();
+    if ports.is_empty() {
+        return None;
+    }
+    Some(StreamInfo {
+        name: name.to_string(),
+        ports,
+        terminate: table
+            .get("global_certificates")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false),
+        live: true,
+    })
+}
+
+/// `upstream` and `sni_routes` of a stored stream. A missing stream table is an error.
+pub fn stream_targets(
+    toml: &str,
+    name: &str,
+) -> Result<(Option<String>, BTreeMap<String, String>), RenderError> {
+    let table = entry_table(toml, "streams", name)?.ok_or_else(|| RenderError::MissingTable {
+        category: "streams",
+        name: name.to_string(),
+    })?;
+    let invalid = || RenderError::InvalidStreamTargets(name.to_string());
+    let upstream = match table.get("upstream") {
+        None => None,
+        Some(toml::Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(invalid()),
+    };
+    let mut routes = BTreeMap::new();
+    match table.get("sni_routes") {
+        None => {}
+        Some(toml::Value::Table(t)) => {
+            for (host, value) in t {
+                let value = value.as_str().ok_or_else(invalid)?;
+                routes.insert(host.clone(), value.to_string());
+            }
+        }
+        Some(_) => return Err(invalid()),
+    }
+    Ok((upstream, routes))
+}
+
+/// The upstreams a stored stream names (`upstream` and the values of `sni_routes`).
+pub fn stream_upstreams(toml: &str, name: &str) -> Result<BTreeSet<String>, RenderError> {
+    let (upstream, routes) = stream_targets(toml, name)?;
+    Ok(upstream.into_iter().chain(routes.into_values()).collect())
+}
+
+/// The `upstream` and `sni_routes` of a stream after the provider's part is set:
+///
+/// - `sni_routes` entries whose upstream is owned (`k8s-`) are dropped, then `targets`
+///   are added for names no hand-made entry has;
+/// - with a TCP listener on the stream (`targets.tcp`), the TCPRoute upstream replaces
+///   `upstream`; otherwise, or without a TCPRoute, an owned `upstream` is dropped and a
+///   hand-made one kept;
+/// - Pingap needs `upstream` or `sni_routes`: without either, `upstream` is the
+///   [`REJECT_UPSTREAM`]. It is dropped again once `sni_routes` has entries.
+pub fn stream_targets_after(
+    upstream: Option<&str>,
+    sni_routes: &BTreeMap<String, String>,
+    targets: &StreamTargets,
+) -> (Option<String>, BTreeMap<String, String>) {
+    let mut routes: BTreeMap<String, String> = sni_routes
+        .iter()
+        .filter(|(_, u)| !is_owned(u))
+        .map(|(h, u)| (h.clone(), u.clone()))
+        .collect();
+    for (host, up) in &targets.sni_routes {
+        routes.entry(host.clone()).or_insert_with(|| up.clone());
+    }
+    let hand_made = upstream.filter(|u| !is_owned(u)).map(str::to_string);
+    let mut upstream = match (&targets.upstream, targets.tcp) {
+        (Some(up), true) => Some(up.clone()),
+        _ => hand_made,
+    };
+    if upstream.is_none() && routes.is_empty() {
+        upstream = Some(REJECT_UPSTREAM.to_string());
+    }
+    if upstream.as_deref() == Some(REJECT_UPSTREAM) && !routes.is_empty() {
+        upstream = None;
+    }
+    (upstream, routes)
+}
+
+/// Sets the provider's part of `streams.<name>` ([`stream_targets_after`]). Returns the
+/// new document, or `None` when nothing changes. Every other byte of the document is
+/// kept, including comments and the hand-made `sni_routes` entries.
+pub fn replace_owned_stream_targets(
+    toml: &str,
+    name: &str,
+    targets: &StreamTargets,
+) -> Result<Option<String>, RenderError> {
+    let (upstream, routes) = stream_targets(toml, name)?;
+    let (new_upstream, new_routes) = stream_targets_after(upstream.as_deref(), &routes, targets);
+    if new_upstream == upstream && new_routes == routes {
+        return Ok(None);
+    }
+    let mut doc = toml
+        .parse::<DocumentMut>()
+        .map_err(|e| RenderError::Toml(e.to_string()))?;
+    let table: &mut dyn TableLike = doc
+        .get_mut("streams")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|t| t.get_mut(name))
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| RenderError::MissingTable {
+            category: "streams",
+            name: name.to_string(),
+        })?;
+    match &new_upstream {
+        Some(up) if upstream.as_ref() != Some(up) => {
+            table.insert("upstream", toml_edit::value(up.as_str()));
+        }
+        Some(_) => {}
+        None => {
+            table.remove("upstream");
+        }
+    }
+    if new_routes != routes {
+        if new_routes.is_empty() {
+            table.remove("sni_routes");
+        } else if let Some(existing) = table
+            .get_mut("sni_routes")
+            .and_then(Item::as_table_like_mut)
+        {
+            let stale: Vec<String> = existing
+                .iter()
+                .filter(|(host, value)| {
+                    value
+                        .as_str()
+                        .is_none_or(|v| new_routes.get(*host).map(String::as_str) != Some(v))
+                })
+                .map(|(host, _)| host.to_string())
+                .collect();
+            for host in stale {
+                existing.remove(&host);
+            }
+            for (host, up) in &new_routes {
+                if existing.get(host).is_none() {
+                    existing.insert(host, toml_edit::value(up.as_str()));
+                }
+            }
+        } else {
+            table.insert("sni_routes", Item::Table(sni_table(&new_routes)));
+        }
+    }
+    Ok(Some(doc.to_string()))
+}
+
+/// `[upstreams.k8s-stream-reject]` ([`REJECT_UPSTREAM`]): a loopback port nothing listens
+/// on, so Pingap's health check marks it down and a connection forwarded to it is
+/// closed at once.
+pub fn render_reject_upstream() -> String {
+    let mut entry = Table::new();
+    entry.insert(
+        "addrs",
+        toml_edit::value(strings([&"127.0.0.1:1".to_string()])),
+    );
+    entry.insert(
+        "remark",
+        toml_edit::value(format!(
+            "{REMARK_PREFIX} upstream that refuses connections: the target of streams \
+             without a route"
+        )),
+    );
+    document("upstreams", REJECT_UPSTREAM, entry)
 }
 
 /// A document holding only `[<category>.<name>]` = `entry`.
@@ -196,6 +468,14 @@ pub fn render_location(name: &str, location: &LocationEntry) -> String {
     let options = &location.options;
     if let Some(retries) = options.max_retries {
         entry.insert("max_retries", toml_edit::value(i64::from(retries)));
+    }
+    if !options.retry_status_codes.is_empty() {
+        let codes: Vec<String> = options
+            .retry_status_codes
+            .iter()
+            .map(u16::to_string)
+            .collect();
+        entry.insert("retry_status_codes", toml_edit::value(codes.join(",")));
     }
     for (key, millis) in [
         ("max_retry_window", options.max_retry_window),
@@ -640,13 +920,14 @@ mod tests {
         proxy_set_headers: Option<Vec<String>>,
         plugins: Option<Vec<String>>,
         max_retries: Option<u8>,
-        #[serde(default, with = "humantime_serde")]
+        #[serde(default, with = "crate::duration::serde::option")]
         max_retry_window: Option<Duration>,
-        #[serde(default, with = "humantime_serde")]
+        retry_status_codes: Option<String>,
+        #[serde(default, with = "crate::duration::serde::option")]
         connection_timeout: Option<Duration>,
-        #[serde(default, with = "humantime_serde")]
+        #[serde(default, with = "crate::duration::serde::option")]
         read_timeout: Option<Duration>,
-        #[serde(default, with = "humantime_serde")]
+        #[serde(default, with = "crate::duration::serde::option")]
         write_timeout: Option<Duration>,
         remark: Option<String>,
     }
@@ -700,6 +981,7 @@ mod tests {
             options: LocationOptions {
                 max_retries: Some(3),
                 max_retry_window: Some(15_000),
+                retry_status_codes: vec![500, 503],
                 connection_timeout: Some(500),
                 read_timeout: Some(500),
                 write_timeout: Some(500),
@@ -723,6 +1005,7 @@ mod tests {
         assert_eq!(conf.plugins, Some(s(&["pingap:requestId", "auth"])));
         assert_eq!(conf.max_retries, Some(3));
         assert_eq!(conf.max_retry_window, Some(Duration::from_secs(15)));
+        assert_eq!(conf.retry_status_codes.as_deref(), Some("500,503"));
         assert_eq!(conf.connection_timeout, Some(Duration::from_millis(500)));
         assert_eq!(conf.read_timeout, Some(Duration::from_millis(500)));
         assert_eq!(conf.write_timeout, Some(Duration::from_millis(500)));
@@ -768,6 +1051,7 @@ mod tests {
         assert_eq!(conf.plugins, None);
         assert_eq!(conf.rewrite, None);
         assert_eq!(conf.max_retries, None);
+        assert_eq!(conf.retry_status_codes, None);
         assert_eq!(conf.read_timeout, None);
     }
 
@@ -908,6 +1192,14 @@ mod tests {
             .remove("k8s-x")
             .unwrap();
         assert_eq!(conf.alpn.as_deref(), Some("H2"));
+        // No `max_h2_streams`: Pingap's default (100 streams per connection) applies.
+        let value: toml::Table = toml::from_str(&out).unwrap();
+        assert!(
+            !value["upstreams"]["k8s-x"]
+                .as_table()
+                .unwrap()
+                .contains_key("max_h2_streams")
+        );
     }
 
     #[test]
@@ -996,7 +1288,7 @@ mod tests {
              path = '~^/api(/|$)', rewrite = '^/api/(.*) /$1', match_headers = ['x-env:canary'], \
              match_query = ['debug:1'], proxy_set_headers = ['host:api.internal'], \
              plugins = [\n \"pingap:requestId\",\n \"auth\",\n], max_retries = 3, \
-             max_retry_window = '15000ms', connection_timeout = \"500ms\", \
+             max_retry_window = '15000ms', retry_status_codes = '500,503', connection_timeout = \"500ms\", \
              read_timeout = \"500ms\", write_timeout = \"500ms\" }}\n",
             60000
         );
@@ -1196,7 +1488,7 @@ global_certificates = true
         allow_headers: Option<String>,
         expose_headers: Option<String>,
         allow_credentials: Option<bool>,
-        #[serde(with = "humantime_serde")]
+        #[serde(with = "crate::duration::serde")]
         max_age: Duration,
         remark: String,
     }
@@ -1298,6 +1590,220 @@ global_certificates = true
         assert_ne!(
             upstream_without_addrs(a, "u"),
             upstream_without_addrs(c, "u")
+        );
+    }
+
+    // Mirror of Pingap's `StreamConf` (0.17), with the fields the provider writes.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StreamConf {
+        addr: String,
+        upstream: Option<String>,
+        sni_routes: Option<BTreeMap<String, String>>,
+        global_certificates: Option<bool>,
+        remark: Option<String>,
+    }
+
+    fn stream_conf(toml: &str, name: &str) -> StreamConf {
+        let mut doc: BTreeMap<String, BTreeMap<String, StreamConf>> = toml::from_str(toml).unwrap();
+        doc.get_mut("streams").unwrap().remove(name).unwrap()
+    }
+
+    fn targets(sni: &[(&str, &str)], upstream: Option<&str>, tcp: bool) -> StreamTargets {
+        StreamTargets {
+            sni_routes: sni
+                .iter()
+                .map(|(h, u)| (h.to_string(), u.to_string()))
+                .collect(),
+            upstream: upstream.map(str::to_string),
+            tcp,
+        }
+    }
+
+    #[test]
+    fn generated_stream_renders_pingap_fields() {
+        let stream = GeneratedStream {
+            port: 9443,
+            terminate: true,
+            tcp: false,
+            listen: "[::]".into(),
+        };
+        let written = Timestamp::from_second(1_700_000_000).unwrap();
+        let toml = render_stream(
+            "k8s-tls-9443",
+            &stream,
+            &targets(
+                &[("*.example.com", "k8s-a"), ("b.example.com", "k8s-b")],
+                None,
+                false,
+            ),
+            written,
+        );
+        let conf = stream_conf(&toml, "k8s-tls-9443");
+        assert_eq!(conf.addr, "[::]:9443");
+        assert_eq!(conf.global_certificates, Some(true));
+        assert_eq!(conf.upstream, None);
+        let routes = conf.sni_routes.unwrap();
+        assert_eq!(routes["*.example.com"], "k8s-a");
+        assert_eq!(routes["b.example.com"], "k8s-b");
+        assert_eq!(stream_written_at(&toml, "k8s-tls-9443"), Some(written));
+        assert!(conf.remark.unwrap().contains("port 9443"));
+        assert!(same_stream_settings(&toml, "k8s-tls-9443", &stream));
+        let passthrough = GeneratedStream {
+            terminate: false,
+            ..stream.clone()
+        };
+        assert!(!same_stream_settings(&toml, "k8s-tls-9443", &passthrough));
+
+        // Without a route: the reject upstream, which Pingap needs as a target.
+        let empty = render_stream(
+            "k8s-tcp-5432",
+            &GeneratedStream {
+                port: 5432,
+                terminate: false,
+                tcp: true,
+                listen: "0.0.0.0".into(),
+            },
+            &targets(&[], None, true),
+            written,
+        );
+        let conf = stream_conf(&empty, "k8s-tcp-5432");
+        assert_eq!(conf.upstream.as_deref(), Some(REJECT_UPSTREAM));
+        assert_eq!(conf.sni_routes, None);
+        assert_eq!(conf.global_certificates, None);
+    }
+
+    #[test]
+    fn stream_info_reads_ports_and_termination() {
+        let toml = "[streams.s]\naddr = \"0.0.0.0:443,[::]:443,unix:/tmp/s.sock\"\n\
+                    global_certificates = true\nupstream = \"u\"\n";
+        let info = stream_info(toml, "s").unwrap();
+        assert_eq!(info.ports, BTreeSet::from([443]));
+        assert!(info.terminate && info.live);
+        assert_eq!(
+            stream_info("[streams.s]\naddr = \"unix:/tmp/s.sock\"\n", "s"),
+            None
+        );
+    }
+
+    #[test]
+    fn stream_targets_keep_hand_made_entries() {
+        let hand = BTreeMap::from([
+            ("hand.example.com".to_string(), "manual".to_string()),
+            ("old.example.com".to_string(), "k8s-old".to_string()),
+        ]);
+        // TLS targets: owned entries replaced, hand-made kept and winning; a hand-made
+        // upstream stays as the fallback.
+        let (upstream, routes) = stream_targets_after(
+            Some("manual"),
+            &hand,
+            &targets(
+                &[("a.example.com", "k8s-a"), ("hand.example.com", "k8s-a")],
+                None,
+                false,
+            ),
+        );
+        assert_eq!(upstream.as_deref(), Some("manual"));
+        assert_eq!(
+            routes,
+            BTreeMap::from([
+                ("a.example.com".to_string(), "k8s-a".to_string()),
+                ("hand.example.com".to_string(), "manual".to_string()),
+            ])
+        );
+        // A TCPRoute replaces the upstream; without one an owned upstream goes.
+        let tcp = targets(&[], Some("k8s-db"), true);
+        assert_eq!(
+            stream_targets_after(Some("manual"), &BTreeMap::new(), &tcp).0,
+            Some("k8s-db".into())
+        );
+        assert_eq!(
+            stream_targets_after(Some("k8s-db"), &hand, &targets(&[], None, true)).0,
+            None
+        );
+        assert_eq!(
+            stream_targets_after(Some("k8s-db"), &BTreeMap::new(), &StreamTargets::default()).0,
+            Some(REJECT_UPSTREAM.into())
+        );
+        // Without a TCP listener, a TCPRoute upstream is not set.
+        assert_eq!(
+            stream_targets_after(None, &hand, &targets(&[], Some("k8s-db"), false)).0,
+            None
+        );
+    }
+
+    #[test]
+    fn replace_owned_stream_targets_edits_in_place() {
+        let toml = "# hand-made\n[streams.tls]\naddr = \"0.0.0.0:8443\" # port\n\
+                    sni_routes = { \"hand.example.com\" = \"manual\", \"x.example.com\" = \"k8s-x\" }\n";
+        let updated = replace_owned_stream_targets(
+            toml,
+            "tls",
+            &targets(&[("a.example.com", "k8s-a")], None, false),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(updated.starts_with("# hand-made\n"), "{updated}");
+        assert!(updated.contains("# port"), "{updated}");
+        let conf = stream_conf(&updated, "tls");
+        assert_eq!(
+            conf.sni_routes.unwrap(),
+            BTreeMap::from([
+                ("a.example.com".to_string(), "k8s-a".to_string()),
+                ("hand.example.com".to_string(), "manual".to_string()),
+            ])
+        );
+        assert_eq!(conf.upstream, None);
+        // Applied again: nothing to change.
+        assert_eq!(
+            replace_owned_stream_targets(
+                &updated,
+                "tls",
+                &targets(&[("a.example.com", "k8s-a")], None, false)
+            )
+            .unwrap(),
+            None
+        );
+        // Everything owned gone, nothing hand-made left in sni_routes: the hand-made
+        // entry stays, so no reject upstream.
+        let cleared = replace_owned_stream_targets(&updated, "tls", &StreamTargets::default())
+            .unwrap()
+            .unwrap();
+        let conf = stream_conf(&cleared, "tls");
+        assert_eq!(conf.sni_routes.unwrap().len(), 1);
+        assert_eq!(conf.upstream, None);
+
+        // A stream with only owned targets gets the reject upstream.
+        let owned = "[streams.db]\naddr = \"0.0.0.0:5432\"\nupstream = \"k8s-db\"\n";
+        let cleared = replace_owned_stream_targets(owned, "db", &StreamTargets::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stream_conf(&cleared, "db").upstream.as_deref(),
+            Some(REJECT_UPSTREAM)
+        );
+        assert!(matches!(
+            replace_owned_stream_targets(owned, "missing", &StreamTargets::default()),
+            Err(RenderError::MissingTable { .. })
+        ));
+        assert!(matches!(
+            replace_owned_stream_targets(
+                "[streams.db]\naddr = \"0.0.0.0:1\"\nupstream = 1\n",
+                "db",
+                &StreamTargets::default()
+            ),
+            Err(RenderError::InvalidStreamTargets(_))
+        ));
+    }
+
+    #[test]
+    fn reject_upstream_is_a_closed_loopback_port() {
+        let toml = render_reject_upstream();
+        let doc: toml::Table = toml::from_str(&toml).unwrap();
+        let entry = doc["upstreams"][REJECT_UPSTREAM].as_table().unwrap();
+        assert_eq!(
+            entry["addrs"].as_array().unwrap()[0].as_str(),
+            Some("127.0.0.1:1")
         );
     }
 }

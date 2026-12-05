@@ -300,9 +300,47 @@ its config is reloaded live), put on the pod template so a change restarts the p
 {{- define "pingap-k8s.restartChecksum" -}}
 {{- $restart := dict "events" (.Values.events.enabled | default false) "server" (.Values.config.server | default dict) -}}
 {{- if .Values.gateway.enabled -}}
-{{- $_ := set $restart "gateway" (dict "controllerName" .Values.gateway.controllerName "maxTxnOps" (.Values.gateway.maxTxnOps | default 64 | int) "generateServers" (include "pingap-k8s.generateServers" . | fromJson)) -}}
+{{- $_ := set $restart "gateway" (dict "controllerName" .Values.gateway.controllerName "maxTxnOps" (.Values.gateway.maxTxnOps | default 64 | int) "generateServers" (include "pingap-k8s.generateServers" . | fromJson) "l4Routes" (.Values.gateway.l4Routes | default false)) -}}
 {{- end -}}
 {{- $restart | toJson | sha256sum | trunc 16 -}}
+{{- end }}
+
+{{/*
+The seed config of the readiness server (TOML), empty without pingap.health.enabled.
+The health plugin looks only at the transparent upstream it names, which is always
+ready, so it answers 503 only while Pingap drains (SIGTERM). Another path gets a
+503 from the location, which has no upstream.
+*/}}
+{{- define "pingap-k8s.pingap.healthServer" -}}
+{{- $p := .Values.pingap }}
+{{- if $p.health.enabled }}
+{{- $port := int $p.health.port }}
+{{- $used := list (int $p.httpPort) (int $p.admin.port) }}
+{{- range $p.networkPolicy.extraPorts | default (list) }}{{ $used = append $used (int .) }}{{ end }}
+{{- range (include "pingap-k8s.gatewayGroups" . | fromJsonArray) }}{{ range .ports }}{{ $used = append $used (int .targetPort) }}{{ end }}{{ end }}
+{{- range ((include "pingap-k8s.generateServers" . | fromJson).ports | default (list)) }}{{ $used = append $used (int .) }}{{ end }}
+{{- if has $port $used }}
+{{- fail "pingap.health.port must differ from pingap.httpPort, the admin port, pingap.networkPolicy.extraPorts and the Gateway ports" }}
+{{- end }}
+
+# Readiness probe of the kubelet (pingap.health): not in any Service.
+[servers.pingap-k8s-readiness]
+addr = "[::]:{{ $port }}"
+locations = ["pingap-k8s-readiness"]
+threads = 1
+
+[locations.pingap-k8s-readiness]
+plugins = ["pingap-k8s-readiness"]
+
+[plugins.pingap-k8s-readiness]
+category = "health"
+path = {{ $p.health.path | quote }}
+upstreams = ["pingap-k8s-readiness"]
+
+[upstreams.pingap-k8s-readiness]
+addrs = []
+discovery = "transparent"
+{{- end }}
 {{- end }}
 
 {{/*
@@ -317,6 +355,9 @@ selector (the quickstart Pingap's labels by default) and ports.
 {{- $selector := $g.pingapSelector | default "" }}
 {{- if .Values.pingap.deploy }}
 {{- $exclude = append $exclude (int .Values.pingap.admin.port) | uniq }}
+{{- if .Values.pingap.health.enabled }}
+{{- $exclude = append $exclude (int .Values.pingap.health.port) | uniq }}
+{{- end }}
 {{- if not $selector }}
 {{- $labels := list }}
 {{- range $line := splitList "\n" (include "pingap-k8s.pingap.selectorLabels" .) }}
@@ -427,6 +468,13 @@ health_check = {{ include "pingap-k8s.tomlString" . }}
 max_txn_ops = {{ .Values.gateway.maxTxnOps | default 64 | int }}
 {{- if .Values.gateway.sessionPersistence }}
 session_persistence = true
+{{- end }}
+{{- if .Values.gateway.l4Routes }}
+l4_routes = true
+streams = {{ include "pingap-k8s.tomlValue" (.Values.gateway.streams | default (list)) }}
+{{- end }}
+{{- with .Values.gateway.serverPorts }}
+server_ports = [{{ range $i, $p := . }}{{ if $i }}, {{ end }}"{{ int $p.port }}:{{ int $p.targetPort }}"{{ end }}]
 {{- end }}
 {{- $gen := include "pingap-k8s.generateServers" . | fromJson }}
 {{- if $gen.enabled }}

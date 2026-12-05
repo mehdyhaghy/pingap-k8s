@@ -356,7 +356,7 @@ fn parse_bool(name: &str, value: &str) -> Result<bool, EtcdError> {
 }
 
 fn parse_duration(name: &str, value: &str) -> Result<Duration, EtcdError> {
-    humantime::parse_duration(value)
+    crate::duration::parse(value)
         .map_err(|e| EtcdError::InvalidUrl(format!("{name}={value:?}: {e}")))
 }
 
@@ -364,7 +364,7 @@ fn parse_duration(name: &str, value: &str) -> Result<Duration, EtcdError> {
 ///
 /// Matches Pingap on: optional `etcd://` scheme, comma-separated hosts, the path taken
 /// verbatim with a `/` in front (no path is `/`), and the query parameters `user`,
-/// `password`, `timeout`, `connect_timeout` (humantime), `enable_history`, `tls`, `ca`,
+/// `password`, `timeout`, `connect_timeout` (durations such as `5s`), `enable_history`, `tls`, `ca`,
 /// `cert`, `key`, `server_name`. Empty values mean "unset", unknown parameters are
 /// ignored, as with Pingap's serde_qs. Stricter than Pingap (these would only fail
 /// later at connect time there): no host or an empty host entry, a query with no path
@@ -1632,6 +1632,33 @@ connection_timeout = "10s"
             add_missing_alpn("[upstreams.other]\n", "api", "H2"),
             Err(EtcdError::MissingTable(_))
         ));
+    }
+
+    /// Pingap 0.17.0 allows 100 concurrent streams per HTTP/2 upstream connection when
+    /// `max_h2_streams` is unset. The controller never writes it, so that default applies,
+    /// and keeps a value set by hand (e.g. `1` for a backend that needs one stream).
+    #[test]
+    fn h2c_upstreams_leave_max_h2_streams_alone() {
+        let out = minimal_upstream(
+            "k8s-grpc",
+            &s(&["10.0.0.1:9000"]),
+            NewUpstream::default(),
+            Some("H2"),
+        );
+        let value: toml::Table = toml::from_str(&out).unwrap();
+        let entry = value["upstreams"]["k8s-grpc"].as_table().unwrap();
+        assert_eq!(entry["alpn"].as_str(), Some("H2"));
+        assert!(!entry.contains_key("max_h2_streams"), "{out}");
+
+        let hand = "[upstreams.api]\naddrs = [\"10.0.0.9:80\"]\nmax_h2_streams = 1\n";
+        let replaced = replace_addrs(hand, "api", &s(&["10.0.0.1:9000"]))
+            .unwrap()
+            .unwrap();
+        let updated = add_missing_alpn(&replaced, "api", "H2").unwrap().unwrap();
+        let value: toml::Table = toml::from_str(&updated).unwrap();
+        let entry = value["upstreams"]["api"].as_table().unwrap();
+        assert_eq!(entry["alpn"].as_str(), Some("H2"));
+        assert_eq!(entry["max_h2_streams"].as_integer(), Some(1));
     }
 
     #[test]

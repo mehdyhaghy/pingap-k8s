@@ -36,7 +36,9 @@
 #                      default GATEWAY-HTTP,GATEWAY-GRPC; GATEWAY-HTTP alone for the
 #                      HTTP run only)
 #   CONF_RUN_TEST      run this one test only (--run-test), e.g. HTTPRouteSimpleSameNamespace
-#   CONF_SKIP_TESTS    comma-separated tests to skip (--skip-tests)
+#   CONF_SKIP_TESTS    comma-separated tests to skip (--skip-tests; default
+#                      BackendTLSPolicyTLSRouteTerminate,TLSRouteHostnameIntersection;
+#                      set it empty to run every test)
 #   CONF_DELETE=1      delete the cluster at the end
 #   CONF_TIMEOUT       per-wait timeout (default 300s)
 #   CONF_TEST_TIMEOUT  timeout of the whole suite run (default 120m)
@@ -133,7 +135,7 @@ kind load docker-image "$IMAGE" "$RUNNER_IMAGE" --name "$CLUSTER"
 # Third-party images of the chart, loaded when already cached locally (only the
 # node's platform; see scripts/e2e-up.sh). The rest is pulled in the cluster.
 node="$CLUSTER-control-plane"
-for img in quay.io/coreos/etcd:v3.6.12 vicanso/pingap:0.16.2; do
+for img in quay.io/coreos/etcd:v3.6.12 vicanso/pingap:0.17.0; do
   if docker image inspect "$img" >/dev/null 2>&1; then
     docker save "$img" | docker exec -i "$node" \
         ctr -n k8s.io images import --platform "linux/$ARCH" --digests \
@@ -157,7 +159,8 @@ kubectl wait --for=condition=Established --timeout=60s \
   crd/gatewayclasses.gateway.networking.k8s.io crd/gateways.gateway.networking.k8s.io \
   crd/listenersets.gateway.networking.k8s.io crd/backendtlspolicies.gateway.networking.k8s.io \
   crd/httproutes.gateway.networking.k8s.io crd/grpcroutes.gateway.networking.k8s.io \
-  crd/referencegrants.gateway.networking.k8s.io
+  crd/referencegrants.gateway.networking.k8s.io crd/tlsroutes.gateway.networking.k8s.io \
+  crd/tcproutes.gateway.networking.k8s.io
 
 # --- chart --------------------------------------------------------------------
 for ns in "$NS" "${CONF_NAMESPACES[@]}"; do
@@ -188,6 +191,17 @@ spec:
     - { name: https, port: 443, targetPort: 443, protocol: TCP }
     - { name: http-8080, port: 8080, targetPort: 8080, protocol: TCP }
     - { name: http-8090, port: 8090, targetPort: 8090, protocol: TCP }
+    - { name: http-5300, port: 5300, targetPort: 5300, protocol: TCP }
+    - { name: tls-8443, port: 8443, targetPort: 8443, protocol: TCP }
+    - { name: tcp-9300, port: 9300, targetPort: 9300, protocol: TCP }
+    - { name: tcp-9301, port: 9301, targetPort: 9301, protocol: TCP }
+    - { name: tcp-9302, port: 9302, targetPort: 9302, protocol: TCP }
+    - { name: tcp-9310, port: 9310, targetPort: 9310, protocol: TCP }
+    - { name: tcp-9311, port: 9311, targetPort: 9311, protocol: TCP }
+    - { name: tcp-9312, port: 9312, targetPort: 9312, protocol: TCP }
+    - { name: tcp-9313, port: 9313, targetPort: 9313, protocol: TCP }
+    - { name: tcp-9320, port: 9320, targetPort: 9320, protocol: TCP }
+    - { name: tcp-9321, port: 9321, targetPort: 9321, protocol: TCP }
 EOF
 
 if [[ "${CONF_REUSE:-0}" == "1" ]]; then
@@ -233,8 +247,16 @@ suite_args=(
 if [[ -n "${CONF_RUN_TEST:-}" ]]; then
   suite_args+=(--run-test="$CONF_RUN_TEST")
 fi
-if [[ -n "${CONF_SKIP_TESTS:-}" ]]; then
-  suite_args+=(--skip-tests="$CONF_SKIP_TESTS")
+# Skipped by default:
+# - BackendTLSPolicyTLSRouteTerminate: a Pingap stream dials its upstreams over plain
+#   TCP, so a TLSRoute in Terminate mode can not re-encrypt to the backend.
+# - TLSRouteHostnameIntersection: its four Gateways share the shared servers (one
+#   address, one stream on 443), so the SNI routes of one serve the hostnames another
+#   must reject; it needs an address per Gateway.
+# (README, TLSRoute and TCPRoute, "Not supported".)
+SKIP_TESTS="${CONF_SKIP_TESTS-BackendTLSPolicyTLSRouteTerminate,TLSRouteHostnameIntersection}"
+if [[ -n "$SKIP_TESTS" ]]; then
+  suite_args+=(--skip-tests="$SKIP_TESTS")
 fi
 # The pod writes the exit code next to the report, then stays up so both can be
 # copied out.

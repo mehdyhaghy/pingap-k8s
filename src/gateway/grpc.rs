@@ -231,7 +231,7 @@ fn is_identifier(part: &str) -> bool {
 }
 
 /// The same JSON in another generated type (the two route kinds share these shapes).
-fn recast<T: Serialize, U: DeserializeOwned>(value: &T) -> Result<U, serde_json::Error> {
+pub(super) fn recast<T: Serialize, U: DeserializeOwned>(value: &T) -> Result<U, serde_json::Error> {
     serde_json::from_value(serde_json::to_value(value)?)
 }
 

@@ -15,7 +15,7 @@ set -euo pipefail
 
 GATEWAY_API_VERSION="${1:-v1.7.0}"
 KOPIUM="${KOPIUM:-kopium}"
-RESOURCES=(gatewayclasses gateways httproutes grpcroutes referencegrants backendtlspolicies listenersets)
+RESOURCES=(gatewayclasses gateways httproutes grpcroutes referencegrants backendtlspolicies listenersets tlsroutes tcproutes)
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/src/gateway/api"

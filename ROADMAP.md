@@ -24,13 +24,15 @@ what has shipped. Ideas and priorities are discussed in issues: open one to prop
 - TLS certificates issued by cert-manager for Gateways, documented and tested end to end.
 - Pingap servers generated for Gateway listeners (`[gateway.generate_servers]`).
 - Cookie session persistence (Experimental-channel `sessionPersistence`).
+- TLSRoute (Passthrough and Terminate) and TCPRoute on Pingap streams (`[streams.*]`, Pingap
+  0.17.0), behind `[gateway] l4_routes`.
 - Fuzzing of the Gateway API translation and the config parsing (`fuzz/`, weekly).
 - Each new Gateway API and Pingap release is flagged by the weekly `upstream-releases`
   workflow and picked up within a month.
 
 ## Later
 
-- TLSRoute and TCPRoute if Pingap gains L4 proxying.
+- `l4_routes` on by default once it has run in production for a while.
 - A 1.0 release once the configuration, the chart values and the Gateway API support are
   stable and the project has production adopters.
 

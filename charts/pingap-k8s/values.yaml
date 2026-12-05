@@ -112,9 +112,26 @@ gateway:
   # Pingap sticky upstreams (README, "Session persistence"). Off, a rule with
   # sessionPersistence is dropped.
   sessionPersistence: false
+  # TLS and TCP listeners, TLSRoutes and TCPRoutes on Pingap streams
+  # ([streams.*], Pingap 0.17.0 or later; README, "TLSRoute and TCPRoute"). Adds
+  # get/list/watch on tlsroutes and tcproutes and patch on their status to the
+  # gateway ClusterRole. Changing this restarts the controller pods.
+  l4Routes: false
+  # Pingap streams (already in etcd) TLS and TCP listeners may be mapped onto, by
+  # port and TLS termination (global_certificates). Empty: every stored stream.
+  # Streams the controller generates (generateServers) are always mapped onto.
+  streams: []
+  # HTTP and HTTPS listener port -> port of the shared Pingap server that serves it,
+  # e.g. [{ port: 443, targetPort: 10443 }]: TLS Passthrough and HTTPS on one port.
+  # A stream on 443 sends the TLSRoute hostnames on as they are (sni_routes) and
+  # every other connection to its fallback upstream, the HTTPS server on 10443
+  # (README, "TLS Passthrough and HTTPS on one port"). TLS and TCP listeners stay
+  # on the stream of their own port.
+  serverPorts: []
   # Generate a Pingap server ("k8s-http-<port>", "k8s-https-<port>") for each
-  # listener port of the shared servers that no Pingap server listens on
-  # (README, "Generated servers"). Pingap binds a new server only when it
+  # listener port of the shared servers that no Pingap server listens on, and
+  # with l4Routes a stream ("k8s-tls-<port>", "k8s-tcp-<port>") for TLS and TCP
+  # listeners (README, "Generated servers"). Pingap binds a new server only when it
   # starts: the listener reports Programmed=False (Pending) until every Ready
   # Pingap pod has restarted after the server was written. Changing this
   # restarts the controller pods.
@@ -130,9 +147,9 @@ gateway:
     # otherwise), e.g. "app.kubernetes.io/name=pingap".
     pingapNamespace: ""
     pingapSelector: ""
-    # With pingap.deploy: listener ports of generated servers to open on the
-    # proxy Service and its NetworkPolicy (Service port = server port), e.g.
-    # [8443].
+    # With pingap.deploy: listener ports of generated servers and streams to
+    # open on the proxy Service and its NetworkPolicy (Service port = server
+    # port), e.g. [8443].
     ports: []
 
 etcd:
@@ -372,7 +389,7 @@ pingap:
   image:
     # The Debian based image: the seed step below needs its shell.
     repository: vicanso/pingap
-    tag: "0.16.2"
+    tag: "0.17.0"
     pullPolicy: IfNotPresent
   # etcd URL for Pingap. Empty: the controller's URL (etcd.url, or the one built
   # for the bundled etcd). Pingap's client TLS Secret is mounted at the same
@@ -404,6 +421,18 @@ pingap:
     password: ""
     # Use an existing Secret with keys "user" and "password" instead.
     existingSecret: ""
+  # Readiness from Pingap's health plugin instead of a TCP check of httpPort.
+  # The seed adds a server "pingap-k8s-readiness" on health.port whose health
+  # plugin answers GET health.path: 200 while Pingap serves, 503 from the first
+  # SIGTERM on (draining). Only the kubelet probes it: no Service has the port,
+  # the NetworkPolicy does not open it, and the answer looks at no upstream of
+  # yours. Like every seeded server it reaches an existing etcd prefix only by
+  # hand (README), and new pods never get Ready without it. Keep Gateway
+  # listeners off this port.
+  health:
+    enabled: false
+    port: 6190
+    path: /ready
   # NetworkPolicy for the quickstart Pingap pods. Proxy traffic on httpPort (and
   # extraPorts) is allowed from anywhere; the admin port only from adminFrom.
   # kubectl port-forward and kubelet probes do not go through NetworkPolicy, so
@@ -431,7 +460,10 @@ pingap:
     # [basic]: on SIGTERM Pingap stops listening, sleeps grace_period (default
     # 5m), then gives its runtimes graceful_shutdown_timeout. Keep
     # preStopSleepSeconds + grace_period + graceful_shutdown_timeout below
-    # terminationGracePeriodSeconds: 15s + 30s + 10s = 55s < 60s.
+    # terminationGracePeriodSeconds: 15s + 30s + 10s = 55s < 60s. With
+    # shutdown_drain_delay (Pingap 0.17+, unset here) Pingap keeps listening
+    # that long after SIGTERM while its health plugin answers 503; it adds to
+    # the sum (see terminationGracePeriodSeconds below).
     config: |
       [basic]
       grace_period = "30s"
@@ -476,6 +508,17 @@ pingap:
   # sleeps preStopSleepSeconds while load balancers catch up, then Pingap gets
   # SIGTERM and shuts down gracefully (seed.config [basic]); SIGKILL comes at
   # terminationGracePeriodSeconds, counted from the start of preStop.
+  #
+  # Two ways to drain, both 55s of the 60s by default:
+  # - preStop (default, works with any etcd prefix): sleep 15s, SIGTERM, then
+  #   grace_period 30s + graceful_shutdown_timeout 10s.
+  # - Pingap (health.enabled): preStopSleepSeconds 0 and
+  #   shutdown_drain_delay = "15s" in [basic]. SIGTERM comes at once, readiness
+  #   answers 503 right away, so load balancers that check the pods see it,
+  #   and Pingap keeps listening for the 15s, then 30s + 10s as above.
+  # Set only one of the two delays: with both, readiness turns 503 only after
+  # preStop. Keep preStopSleepSeconds + shutdown_drain_delay + grace_period +
+  # graceful_shutdown_timeout below terminationGracePeriodSeconds.
   terminationGracePeriodSeconds: 60
   # 0 disables the preStop hook.
   preStopSleepSeconds: 15

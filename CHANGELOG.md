@@ -1,7 +1,50 @@
 # Changelog
 
-## Unreleased
+## 0.17.0 (2026-12-05)
 
+Tested with Pingap 0.17.0 (`pingap.image.tag`). Versions still follow Pingap, now as Pingap's
+patch times ten plus our own release number, which keeps every version valid semver: Pingap
+0.17.0 gives 0.17.0 to 0.17.9, Pingap 0.17.1 gives 0.17.10 to 0.17.19, and Pingap 0.16.2 gave
+0.16.20 to 0.16.29 as before. 0.16.21 was never released; its entries are part of this release.
+
+- Gateway API: HTTPRoute `retry.codes` works. A rule with codes is no longer dropped; its
+  location gets Pingap 0.17.0's `retry_status_codes`, so an idempotent request (GET, HEAD, PUT,
+  DELETE, OPTIONS, TRACE) that gets one of those statuses is retried on another backend, up to
+  `attempts` times. A POST or PATCH is not retried on a status. `HTTPRouteRetryCodes` is not
+  claimed: the request timeout stops new retries but does not end one that runs past it with a
+  504.
+- Chart: `pingap.health.enabled` (off by default) seeds a server on port 6190 whose Pingap
+  `health` plugin answers the readiness probe of the quickstart Pingap pods, and answers 503
+  from SIGTERM on. With `pingap.preStopSleepSeconds: 0` and `shutdown_drain_delay` (Pingap
+  0.17.0) in the seed `[basic]`, Pingap drains on its own: readiness fails at once while it
+  keeps listening, so load balancers that check the pods stop sending first. The port is in no
+  Service and not opened by the NetworkPolicy. The default stays the 15 s `preStop` sleep.
+- Gateway API: TLSRoute and TCPRoute (Standard channel in v1.7.0) on Pingap streams
+  (`[streams.*]`, new in Pingap 0.17.0), off by default: turn it on with
+  `[gateway] l4_routes = true` (chart: `gateway.l4Routes`). TLS Passthrough listeners map
+  TLSRoute hostnames to the stream's `sni_routes`, TLS Terminate listeners do the same on a
+  stream with `global_certificates` and the listener's certificates, and a TCP listener
+  forwards to its TCPRoute's backends. Listeners map onto streams by port (`[gateway] streams`
+  and the groups' `streams`), and generated servers add `k8s-tls-<port>` and `k8s-tcp-<port>`
+  streams. The GatewayClass then lists `TCPRoute`, `TLSRoute` and `TLSRouteModeTerminate`.
+  UDPRoute stays unsupported: Pingap has no UDP listeners. Every TCPRoute a listener allows
+  is accepted; the oldest one gets the traffic. TLS listeners of both modes on one port of a
+  Gateway get `ProtocolConflict`.
+- Gateway API: `[gateway] server_ports` (chart: `gateway.serverPorts`) serves TLS Passthrough
+  and HTTPS listeners on one port: a stream on the port passes TLSRoute hostnames through and
+  sends the rest to the HTTPS server on an internal port (README, "TLS Passthrough and HTTPS on
+  one port").
+- Gateway API: a listener of a ListenerSet that loses to a listener of its Gateway or of an
+  older ListenerSet no longer conflicts the other listeners of its set, and a conflicted
+  listener reports no `supportedKinds`.
+- Pingap 0.17.0 is the quickstart default and the version the e2e and conformance suites run
+  against. Pingap 0.17.0 runs HTTP/2 upstreams (gRPC) with up to 100 streams per connection
+  instead of 1 by default.
+- The minimum Rust version for building is 1.95 (kube 5.2). Updated dependencies, the Rust
+  1.100 build image and the pinned GitHub Actions.
+- Durations (config file, etcd URL, health checks, Pingap values) are read by the controller's
+  own parser, which follows Pingap 0.17.0's: the same syntax as before (`500ms`, `1h30m`,
+  `1.5s`, `1d`), without the unmaintained `humantime` crate.
 - Removed the deprecated `ipv4_only` option; use `ip_family` (`"ipv4"` or `"primary"`). A
   config or chart values that still set it are rejected. The chart now sets `ip_family: primary`.
 - Gateway API: editing the `locations` of a hand-made Pingap server whose array holds
@@ -53,8 +96,6 @@
 - Error messages no longer show the etcd password when the URL writes the parameter name
   encoded (`pass%77ord=...`): the name is now decoded before it is redacted, as the parser
   reads it.
-
-## 0.16.21 (2026-11-08)
 
 - kubectl plugin on Windows: `kubectl-pingap_<version>_windows_amd64.zip` in every release and
   in the krew manifest.
