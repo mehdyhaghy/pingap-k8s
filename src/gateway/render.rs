@@ -197,6 +197,14 @@ pub fn render_location(name: &str, location: &LocationEntry) -> String {
     if let Some(retries) = options.max_retries {
         entry.insert("max_retries", toml_edit::value(i64::from(retries)));
     }
+    if !options.retry_status_codes.is_empty() {
+        let codes: Vec<String> = options
+            .retry_status_codes
+            .iter()
+            .map(u16::to_string)
+            .collect();
+        entry.insert("retry_status_codes", toml_edit::value(codes.join(",")));
+    }
     for (key, millis) in [
         ("max_retry_window", options.max_retry_window),
         ("connection_timeout", options.connection_timeout),
@@ -642,6 +650,7 @@ mod tests {
         max_retries: Option<u8>,
         #[serde(default, with = "crate::duration::serde::option")]
         max_retry_window: Option<Duration>,
+        retry_status_codes: Option<String>,
         #[serde(default, with = "crate::duration::serde::option")]
         connection_timeout: Option<Duration>,
         #[serde(default, with = "crate::duration::serde::option")]
@@ -700,6 +709,7 @@ mod tests {
             options: LocationOptions {
                 max_retries: Some(3),
                 max_retry_window: Some(15_000),
+                retry_status_codes: vec![500, 503],
                 connection_timeout: Some(500),
                 read_timeout: Some(500),
                 write_timeout: Some(500),
@@ -723,6 +733,7 @@ mod tests {
         assert_eq!(conf.plugins, Some(s(&["pingap:requestId", "auth"])));
         assert_eq!(conf.max_retries, Some(3));
         assert_eq!(conf.max_retry_window, Some(Duration::from_secs(15)));
+        assert_eq!(conf.retry_status_codes.as_deref(), Some("500,503"));
         assert_eq!(conf.connection_timeout, Some(Duration::from_millis(500)));
         assert_eq!(conf.read_timeout, Some(Duration::from_millis(500)));
         assert_eq!(conf.write_timeout, Some(Duration::from_millis(500)));
@@ -768,6 +779,7 @@ mod tests {
         assert_eq!(conf.plugins, None);
         assert_eq!(conf.rewrite, None);
         assert_eq!(conf.max_retries, None);
+        assert_eq!(conf.retry_status_codes, None);
         assert_eq!(conf.read_timeout, None);
     }
 
@@ -1004,7 +1016,7 @@ mod tests {
              path = '~^/api(/|$)', rewrite = '^/api/(.*) /$1', match_headers = ['x-env:canary'], \
              match_query = ['debug:1'], proxy_set_headers = ['host:api.internal'], \
              plugins = [\n \"pingap:requestId\",\n \"auth\",\n], max_retries = 3, \
-             max_retry_window = '15000ms', connection_timeout = \"500ms\", \
+             max_retry_window = '15000ms', retry_status_codes = '500,503', connection_timeout = \"500ms\", \
              read_timeout = \"500ms\", write_timeout = \"500ms\" }}\n",
             60000
         );

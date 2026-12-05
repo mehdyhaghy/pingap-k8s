@@ -173,6 +173,14 @@ fn check_desired(desired: &Desired, plugins: &BTreeSet<String>) {
                 "{rendered}"
             );
         }
+        let codes = &location.options.retry_status_codes;
+        assert!(
+            codes.is_empty()
+                || (location.options.max_retries.is_some_and(|n| n > 0)
+                    && codes.windows(2).all(|w| w[0] < w[1])
+                    && codes.iter().all(|c| (400..=599).contains(c))),
+            "location {name} has retry_status_codes Pingap rejects or retries wrongly: {codes:?}"
+        );
         if let Some(upstream) = &location.upstream {
             assert!(
                 desired.upstreams.contains_key(upstream) || desired.external.contains_key(upstream),

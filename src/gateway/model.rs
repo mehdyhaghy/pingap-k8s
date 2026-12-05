@@ -230,8 +230,12 @@ pub struct LocationEntry {
 /// milliseconds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocationOptions {
-    /// Retries of a connection that could not be established, each to another backend.
+    /// Retries of a connection that could not be established or of a response with one
+    /// of `retry_status_codes`, each to another backend.
     pub max_retries: Option<u8>,
+    /// Response statuses (400-599, sorted, no duplicates) on which an idempotent request
+    /// is retried; empty for none.
+    pub retry_status_codes: Vec<u16>,
     /// The time from the start of the request after which no retry is made.
     pub max_retry_window: Option<u64>,
     pub connection_timeout: Option<u64>,

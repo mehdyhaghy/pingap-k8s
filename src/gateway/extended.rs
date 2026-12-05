@@ -1,14 +1,17 @@
 //! The extended HTTPRoute features that need more than a match or a header plugin:
 //! `retry`, `timeouts`, the CORS filter and the RequestMirror filter (pure, no I/O).
 //!
-//! **Retries.** Pingap retries a request only when the connection to the backend could
-//! not be established (each retry to another backend), never on a response status,
-//! which is what the Gateway API asks for at least ("SHOULD retry when ... the
-//! connection could not be established"). `attempts` becomes the location's
-//! `max_retries` (0 disables, the default is 1, at most 255) and a request timeout its
-//! `max_retry_window`. `codes` cannot be honored: the rule is dropped. Pingap retries at
-//! once, so a route with `backoff` is not accepted (`UnsupportedValue`), as the
-//! Gateway API requires of implementations without backoff.
+//! **Retries.** Pingap retries a request when the connection to the backend could not
+//! be established, which is what the Gateway API asks for at least ("SHOULD retry when
+//! ... the connection could not be established"), and, with `codes`, when the backend
+//! answers with one of them (the location's `retry_status_codes`, Pingap 0.17.0). Each
+//! retry goes to another backend where there is one. `attempts` becomes the location's
+//! `max_retries` (0 disables both, the default is 1, at most 255), shared by both kinds
+//! of retry, and a request timeout its `max_retry_window`. Pingap retries on a status
+//! only idempotent requests (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) whose body still
+//! fits Pingora's retry buffer; others get the backend's response as it is. Pingap
+//! retries at once, so a route with `backoff` is not accepted (`UnsupportedValue`), as
+//! the Gateway API requires of implementations without backoff.
 //!
 //! **Timeouts.** `request` and `backendRequest` become the location's connection,
 //! read and write timeouts (the shorter of the two when both are set). Pingap's read
@@ -142,15 +145,24 @@ pub fn location_options(rule: &HttpRouteRules) -> Result<LocationOptions, String
         out.write_timeout = Some(timeout);
     }
     if let Some(retry) = rule.retry.as_ref() {
-        if retry.codes.as_ref().is_some_and(|c| !c.is_empty()) {
-            return Err(
-                "retry.codes is not supported (Pingap retries only connections that fail)".into(),
-            );
+        let mut codes: Vec<u16> = Vec::new();
+        for &code in retry.codes.iter().flatten() {
+            // The CRD allows 400-599 only, as does Pingap.
+            let code = u16::try_from(code)
+                .ok()
+                .filter(|c| (400..=599).contains(c))
+                .ok_or_else(|| format!("retry.codes {code} is not in 400-599"))?;
+            codes.push(code);
         }
+        codes.sort_unstable();
+        codes.dedup();
         let attempts = retry.attempts.unwrap_or(1).clamp(0, i64::from(u8::MAX));
+        // Zero disables retries: no `retry_status_codes` either, which would make
+        // Pingap retry once.
         if attempts > 0 {
             out.max_retries = u8::try_from(attempts).ok();
             out.max_retry_window = request.filter(|r| *r > 0);
+            out.retry_status_codes = codes;
         }
     }
     Ok(out)
@@ -571,8 +583,27 @@ mod tests {
         assert_eq!((o.max_retries, o.max_retry_window), (None, None));
         let o = options(json!({"retry": {"attempts": 2, "codes": []}})).unwrap();
         assert_eq!(o.max_retries, Some(2));
-        let e = options(json!({"retry": {"attempts": 2, "codes": [503]}})).unwrap_err();
-        assert!(e.contains("retry.codes"), "{e}");
+        assert!(o.retry_status_codes.is_empty());
+    }
+
+    #[test]
+    fn retry_codes_become_retry_status_codes() {
+        let options = |value: serde_json::Value| location_options(&rule(value));
+        let o = options(json!({"retry": {"codes": [504, 500, 503, 429, 500]}})).unwrap();
+        assert_eq!(o.max_retries, Some(1));
+        assert_eq!(o.retry_status_codes, vec![429, 500, 503, 504]);
+        let o = options(json!({"retry": {"attempts": 3, "codes": [400, 599]}})).unwrap();
+        assert_eq!(
+            (o.max_retries, o.retry_status_codes),
+            (Some(3), vec![400, 599])
+        );
+        // Zero attempts: no retry at all, so no codes (Pingap would retry once).
+        let o = options(json!({"retry": {"attempts": 0, "codes": [503]}})).unwrap();
+        assert_eq!(o, LocationOptions::default());
+        for bad in [399, 600, 0, -1, 70_000] {
+            let e = options(json!({"retry": {"codes": [503, bad]}})).unwrap_err();
+            assert!(e.contains("retry.codes"), "{bad}: {e}");
+        }
     }
 
     #[test]

@@ -434,7 +434,7 @@ Conformance (v1.7.0): GATEWAY-HTTP core 40/40 and extended 46/46; GATEWAY-GRPC c
 | `RequestHeaderModifier`, `ResponseHeaderModifier` | `request_headers` / `response_headers` plugins (Host goes to `proxy_set_headers`) |
 | `RequestRedirect`, `URLRewrite` | the `redirect` plugin; the location `rewrite` and `proxy_set_headers` |
 | `CORS`, `RequestMirror` | the `cors` plugin; one `mirror` plugin per filter |
-| `retry`, `timeouts` | location `max_retries`; connect, read and write timeouts |
+| `retry`, `timeouts` | location `max_retries` and `retry_status_codes`; connect, read and write timeouts |
 | status | `Accepted`, `Programmed`, `ResolvedRefs`, listener and route parent conditions, written by the leader. Conditions of other controllers are kept. |
 
 Details and limits:
@@ -442,8 +442,14 @@ Details and limits:
 - **Timeouts** (`request`, `backendRequest`) apply per read and write, not to the whole
   exchange: a backend that does not start to answer in time gets a 504, one that sends its body
   slowly does not. `0s` becomes the longest Gateway API duration.
-- **Retries**: `attempts` retries connection failures only, each to another backend.
-  `retry.codes` drops the rule (Pingap never retries on a status); `retry.backoff` makes the route
+- **Retries**: `attempts` (default 1, `0` disables) retries connection failures and, with
+  `retry.codes` (any of 400-599), responses with one of those statuses (location
+  `retry_status_codes`, Pingap 0.17.0), each to another backend where there is one. Both kinds
+  share `attempts`. Pingap retries on a status only idempotent requests (GET, HEAD, PUT, DELETE,
+  OPTIONS, TRACE) whose body fits Pingora's 64 KiB retry buffer; a POST or PATCH gets the
+  backend's response as it is. The `request` timeout only stops new retries from starting, so a
+  retry that runs past it ends with the backend's status, not a 504; `HTTPRouteRetryCodes` is
+  therefore not claimed as a supported feature. `retry.backoff` makes the route
   `Accepted=False` (`UnsupportedValue`), since Pingap retries at once.
 - **Mirrors** go to the Service's cluster DNS name (bodies up to 1 MiB; several per rule;
   `percent` and `fraction` honored).
@@ -706,7 +712,8 @@ ignored.
 Not supported: TCPRoute, UDPRoute and TLSRoute (passthrough and terminate; Pingap gained L4
 TCP and TLS SNI passthrough listeners, `[streams.*]`, in 0.17.0, which the controller does not
 program yet), method matching and regex
-header or query matches, `HTTPRouteRetryCodes`, retry backoff, BackendTLSPolicy SAN validation,
+header or query matches, `HTTPRouteRetryCodes` (retry codes work, but the request timeout does
+not bound the retries; see Retries above), retry backoff, BackendTLSPolicy SAN validation,
 filters that differ between the weighted backendRefs of a rule, and session persistence other
 than session cookies (see [Session persistence](#session-persistence); it has no supported
 feature name in v1.7.0).

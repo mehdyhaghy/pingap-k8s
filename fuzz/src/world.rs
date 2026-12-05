@@ -596,7 +596,7 @@ fn rule(u: &mut Unstructured<'_>, grpc: bool) -> Result<Value> {
                     maybe(u, |u| {
                         Ok(json!(list(u, 3, |u| pick(
                             u,
-                            &[500, 502, 503, 504, 404, 0]
+                            &[500, 502, 503, 504, 404, 429, 600, 0]
                         ))?))
                     })?,
                 );
