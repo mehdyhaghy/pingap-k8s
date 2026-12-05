@@ -2469,8 +2469,14 @@ fn route_kind(kind: &str) -> GatewayStatusListenersSupportedKinds {
 /// `GatewaySpec.listeners` "MAY merge separate Gateways" case), and their routes are
 /// served side by side.
 fn mark_conflicts(listeners: &mut [Listener<'_>], indices: &[usize]) {
-    let candidates =
-        |l: &Listener<'_>| l.supported_protocol && open_for_conflicts(l) && l.conflicted.is_none();
+    // A TLS or TCP listener without a stream on its port still conflicts (TLS modes on one
+    // port); an HTTP or HTTPS one keeps `PortUnavailable` and leaves the others valid.
+    let candidates = |l: &Listener<'_>| {
+        l.supported_protocol
+            && l.conflicted.is_none()
+            && (l.accepted.is_ok()
+                || (open_for_conflicts(l) && matches!(l.spec.protocol.as_str(), "TLS" | "TCP")))
+    };
     let mut found: Vec<(usize, &'static str, String)> = Vec::new();
     for &i in indices {
         let l = &listeners[i];
@@ -9570,6 +9576,34 @@ mod tests {
                 .get("gw-443")
                 .is_none_or(|l| l.is_empty())
         );
+    }
+
+    #[test]
+    fn https_listener_on_a_plain_server_port_does_not_conflict() {
+        // e2e 20: HTTPS on the port of a plain server is `PortUnavailable`, and the HTTP
+        // listener on that port stays valid, with or without `l4_routes`.
+        let mut bad = https_listener("bad-tls", Some("tls.example.com"), "cert");
+        bad["port"] = json!(80);
+        for world in [World::new(), l4_world()] {
+            let gw = gateway(
+                "ns",
+                "gw",
+                0,
+                json!([
+                    http_listener("http", 80, Some("a.example.com")),
+                    bad.clone()
+                ]),
+            );
+            let d = world.gw(gw).run();
+            assert_eq!(
+                listener_cond(&d, "gw", "http", "Accepted"),
+                tf("True", "Accepted")
+            );
+            assert_eq!(
+                listener_cond(&d, "gw", "bad-tls", "Accepted"),
+                tf("False", "PortUnavailable")
+            );
+        }
     }
 
     #[test]
