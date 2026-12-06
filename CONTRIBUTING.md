@@ -48,6 +48,13 @@ and start it by hand for a clean run (`gh workflow run ci`, or Actions > ci > Ru
 IPv4 and dual-stack. The `release` workflow runs all of it before it publishes
 anything.
 
+Pingap has two TLS backends: OpenSSL (the default build and image) and rustls (image tags
+`<version>-rustls-full`). Develop and test against the pinned OpenSSL image. The release gate
+runs the IPv4 e2e job once more against the rustls build of the same Pingap version
+(`-f rustls-gate=true` runs it by hand). Locally: `E2E_PINGAP_TAG=0.17.0-rustls-full
+scripts/e2e-run.sh`, and `CONF_PINGAP_TAG=0.17.0-rustls-full scripts/conformance.sh` for the
+conformance suite.
+
 Line coverage: `cargo llvm-cov --lib --bins` (add `--test 'etcd_*'` with `PINGAP_K8S_TEST_ETCD`
 set to include the etcd tests).
 

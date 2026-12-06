@@ -41,6 +41,9 @@ jobs:
   ci:
     name: ci
     uses: ./.github/workflows/ci.yml
+    with:
+      # The release gate: the e2e tests also run against Pingap's rustls build.
+      rustls-gate: true
     permissions:
       contents: read
 

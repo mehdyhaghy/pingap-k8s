@@ -21,8 +21,8 @@ changing Pingap:
   BackendTLSPolicy.
 
 Pingap instances started with `--autoreload` apply each change without a restart. Each release
-is tested against one Pingap version (0.17.x with Pingap 0.17.0) and the official Gateway API
-conformance suite (see [Gateway API](#gateway-api)).
+is tested against one Pingap version (0.17.x with Pingap 0.17.0; the e2e tests with both of its
+TLS backends, OpenSSL and rustls) and the official Gateway API conformance suite (see [Gateway API](#gateway-api)).
 
 <p align="center">
   <img src="docs/pingap-k8s-flow.svg" alt="pingap-k8s flow: the controller watches the Kubernetes API, writes pod addresses and routes into etcd, and Pingap reloads them and sends traffic straight to the pods" width="100%">

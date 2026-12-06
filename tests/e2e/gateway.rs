@@ -4517,9 +4517,14 @@ fn client_certs(name: &str) -> (String, String, String) {
 }
 
 /// The HTTP status of a GET of `https://<host>:<port>/hostname` from the client pod,
-/// with the client certificate in `/tmp/e2e-t44.crt` and `.key` when `with_cert`; 0 when
-/// the TLS handshake fails.
-async fn mtls_status(front: &Front, port: u16, host: &str, with_cert: bool) -> anyhow::Result<u16> {
+/// with the client certificate `<cert>.crt` and its key `<cert>.key` when `cert` is set;
+/// 0 when the TLS handshake fails.
+async fn mtls_status(
+    front: &Front,
+    port: u16,
+    host: &str,
+    cert: Option<&str>,
+) -> anyhow::Result<u16> {
     let mut cmd: Vec<String> = [
         "curl",
         "-s",
@@ -4534,8 +4539,13 @@ async fn mtls_status(front: &Front, port: u16, host: &str, with_cert: bool) -> a
     .iter()
     .map(|s| s.to_string())
     .collect();
-    if with_cert {
-        cmd.extend(["--cert", "/tmp/e2e-t44.crt", "--key", "/tmp/e2e-t44.key"].map(String::from));
+    if let Some(cert) = cert {
+        cmd.extend([
+            "--cert".into(),
+            format!("{cert}.crt"),
+            "--key".into(),
+            format!("{cert}.key"),
+        ]);
     }
     cmd.push("--resolve".into());
     cmd.push(front.resolve(host, port));
@@ -4551,7 +4561,9 @@ async fn mtls_status(front: &Front, port: u16, host: &str, with_cert: bool) -> a
 /// `spec.tls.frontend.default.validation` with the test CA in ConfigMap `t44-ca`. The
 /// controller writes the CA into the server's `tls_client_ca`; once Pingap restarted, a
 /// client without a certificate is refused in the TLS handshake and one with a
-/// certificate of the CA gets 200.
+/// certificate of the CA gets 200. Then `mode: AllowInsecureFallback` (`tls_client_auth =
+/// "optional"`): after the next restart a client without a certificate gets 200 too, and
+/// one with a certificate of another CA is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_44_frontend_client_certificate_validation() {
     const T: &str = "e2e_44";
@@ -4571,6 +4583,8 @@ async fn e2e_44_frontend_client_certificate_validation() {
     ready(&env).await;
     with_objects(&env, &objs, async {
         let (ca, cert, client_key) = client_certs("t44-client");
+        // A client certificate of another CA: never valid for the listener.
+        let (_, other_cert, other_key) = client_certs("t44-other");
         apply_tls_secret(&env, &ns, "t44-tls", host).await.unwrap();
         let mut gw = gateway(
             &ns,
@@ -4591,7 +4605,7 @@ async fn e2e_44_frontend_client_certificate_validation() {
                     "metadata": { "name": "t44-ca", "namespace": ns },
                     "data": { "ca.crt": ca },
                 }),
-                gw,
+                gw.clone(),
                 route(
                     &ns,
                     "t44",
@@ -4660,6 +4674,8 @@ async fn e2e_44_frontend_client_certificate_validation() {
         for (file, pem) in [
             ("/tmp/e2e-t44.crt", &cert),
             ("/tmp/e2e-t44.key", &client_key),
+            ("/tmp/e2e-t44-other.crt", &other_cert),
+            ("/tmp/e2e-t44-other.key", &other_key),
         ] {
             let out = front
                 .kubectl
@@ -4679,7 +4695,7 @@ async fn e2e_44_frontend_client_certificate_validation() {
             TRAFFIC_WAIT,
             POLL,
             || async {
-                match mtls_status(&front, GENERATED_PORT, host, true).await? {
+                match mtls_status(&front, GENERATED_PORT, host, Some("/tmp/e2e-t44")).await? {
                     200 => Ok(Some(())),
                     status => anyhow::bail!("status {status}"),
                 }
@@ -4687,11 +4703,85 @@ async fn e2e_44_frontend_client_certificate_validation() {
         )
         .await
         .unwrap();
-        let without = mtls_status(&front, GENERATED_PORT, host, false)
+        let without = mtls_status(&front, GENERATED_PORT, host, None)
             .await
             .unwrap();
         println!("[{T}] without a certificate: {without}");
         assert_eq!(without, 0, "a client without a certificate must be refused");
+        let other = mtls_status(&front, GENERATED_PORT, host, Some("/tmp/e2e-t44-other"))
+            .await
+            .unwrap();
+        println!("[{T}] with a certificate of another CA: {other}");
+        assert_eq!(other, 0, "a certificate of another CA must be refused");
+
+        // AllowInsecureFallback: tls_client_auth = "optional".
+        gw["spec"]["tls"]["frontend"]["default"]["validation"]["mode"] =
+            json!("AllowInsecureFallback");
+        apply(&env, &gw).await.unwrap();
+        wait_for(
+            "server with the optional client CA stored",
+            STATUS_WAIT,
+            POLL,
+            || async {
+                match env.etcd.get(&key).await? {
+                    Some(kv) if kv.value.contains("tls_client_auth = \"optional\"") => Ok(Some(())),
+                    other => anyhow::bail!("{key}: {other:?}"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        k8s::rollout_restart(&env.client, &env.namespace, &env.pingap_deployment)
+            .await
+            .unwrap();
+        k8s::wait_deployment_rolled_out(
+            &env.client,
+            &env.namespace,
+            &env.pingap_deployment,
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+        // The restart replaced the Pingap pod: its new IP.
+        let front = Front::new(&env).await.unwrap();
+        // The status may still show the earlier Programmed: the traffic tells.
+        wait_for(
+            "client without a certificate gets 200",
+            TRAFFIC_WAIT,
+            POLL,
+            || async {
+                match mtls_status(&front, GENERATED_PORT, host, None).await? {
+                    200 => Ok(Some(())),
+                    status => anyhow::bail!("status {status}"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        wait_obj_for(
+            &env,
+            "listener mtls programmed (optional)",
+            Duration::from_secs(180),
+            GATEWAYS,
+            Some(&ns),
+            "t44",
+            |g| listener_cond_is(g, "mtls", "Programmed", "True", "Programmed"),
+        )
+        .await
+        .unwrap();
+        let with = mtls_status(&front, GENERATED_PORT, host, Some("/tmp/e2e-t44"))
+            .await
+            .unwrap();
+        println!("[{T}] optional, with a certificate: {with}");
+        assert_eq!(with, 200, "a valid certificate must still be let in");
+        let other = mtls_status(&front, GENERATED_PORT, host, Some("/tmp/e2e-t44-other"))
+            .await
+            .unwrap();
+        println!("[{T}] optional, with a certificate of another CA: {other}");
+        assert_eq!(
+            other, 0,
+            "optional still refuses a certificate that does not verify"
+        );
     })
     .await;
 

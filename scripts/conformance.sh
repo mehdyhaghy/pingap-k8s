@@ -42,6 +42,9 @@
 #   CONF_DELETE=1      delete the cluster at the end
 #   CONF_TIMEOUT       per-wait timeout (default 300s)
 #   CONF_TEST_TIMEOUT  timeout of the whole suite run (default 120m)
+#   CONF_PINGAP_TAG    Pingap image tag instead of the pinned one (pingap.image.tag),
+#                      e.g. 0.17.0-rustls-full for Pingap's rustls build; a
+#                      Debian-based tag: the seed init container needs a shell
 #   GATEWAY_API_SRC    an existing checkout of kubernetes-sigs/gateway-api at
 #                      $GATEWAY_API_VERSION (default: a shallow clone in
 #                      target/conformance/gateway-api)
@@ -135,7 +138,7 @@ kind load docker-image "$IMAGE" "$RUNNER_IMAGE" --name "$CLUSTER"
 # Third-party images of the chart, loaded when already cached locally (only the
 # node's platform; see scripts/e2e-up.sh). The rest is pulled in the cluster.
 node="$CLUSTER-control-plane"
-for img in quay.io/coreos/etcd:v3.6.12 vicanso/pingap:0.17.0; do
+for img in quay.io/coreos/etcd:v3.6.12 "vicanso/pingap:${CONF_PINGAP_TAG:-0.17.0}"; do
   if docker image inspect "$img" >/dev/null 2>&1; then
     docker save "$img" | docker exec -i "$node" \
         ctr -n k8s.io images import --platform "linux/$ARCH" --digests \
@@ -167,11 +170,16 @@ for ns in "$NS" "${CONF_NAMESPACES[@]}"; do
   kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 done
 log "installing the chart"
+pingap_tag=()
+if [[ -n "${CONF_PINGAP_TAG:-}" ]]; then
+  pingap_tag=(--set "pingap.image.tag=$CONF_PINGAP_TAG")
+fi
 helm upgrade --install "$RELEASE" "$ROOT/charts/pingap-k8s" \
   --namespace "$NS" \
   -f "$ROOT/tests/conformance/values.yaml" \
   --set "image.repository=${IMAGE%:*}" \
-  --set "image.tag=${IMAGE##*:}" >/dev/null
+  --set "image.tag=${IMAGE##*:}" \
+  "${pingap_tag[@]}" >/dev/null
 
 # Every listener port of the seed config, for gateway.addresses.
 kubectl apply -f - >/dev/null <<EOF

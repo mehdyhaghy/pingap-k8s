@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Release gate: a release also runs the e2e tests against Pingap's rustls build
+  (`<pinned tag>-rustls-full`); day to day, CI and development use the default OpenSSL build.
+  `gh workflow run ci -f rustls-gate=true` runs it by hand.
+- e2e test 44 also covers `AllowInsecureFallback` (`tls_client_auth = "optional"`) and a client
+  certificate of another CA.
+- `scripts/conformance.sh`: `CONF_PINGAP_TAG` runs the suite against another Pingap image tag,
+  e.g. `0.17.0-rustls-full`.
+
 ## 0.17.2 (2026-12-05)
 
 - `[etcd] record_history` (chart: `etcd.recordHistory`, off by default): controller writes

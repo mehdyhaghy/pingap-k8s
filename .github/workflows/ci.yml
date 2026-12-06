@@ -10,7 +10,16 @@ on:
         description: Run the e2e tests against the newest Pingap image instead of the pinned one
         type: boolean
         default: false
+      rustls-gate:
+        description: Also run the e2e tests against the rustls build of Pingap (the release gate)
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      rustls-gate:
+        description: Also run the e2e tests against the rustls build of Pingap (the release gate)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -244,7 +253,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   e2e:
-    name: e2e (kind ${{ matrix.node }}${{ matrix.ipFamily == 'dual' && ', dual-stack' || '' }})
+    name: e2e (kind ${{ matrix.node }}${{ matrix.ipFamily == 'dual' && ', dual-stack' || '' }}${{ matrix.tls == 'rustls' && ', Pingap rustls' || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -254,26 +263,30 @@ jobs:
         node:
           - kindest/node:v1.37.0
         ipFamily: [ipv4]
+        # Pingap's TLS backend. Development and the usual runs use the default
+        # OpenSSL build; the release gate (rustls-gate) also runs the IPv4 job
+        # against the rustls build of the same Pingap version.
+        tls: ${{ fromJSON(inputs.rustls-gate && '["openssl","rustls"]' || '["openssl"]') }}
         include:
           # Dual-stack nodes and pods: the controller ([::]:9090) and the seeded
           # Pingap listener ([::]:8080) must serve IPv4 there too. The test app's
           # Services stay single-stack IPv4, so the expected addrs do not change.
           - node: kindest/node:v1.37.0
             ipFamily: dual
+            tls: openssl
     env:
       KIND_VERSION: v0.33.0
       # kind-linux-amd64.sha256sum of that release.
       KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
       KIND_NODE_IMAGE: ${{ matrix.node }}
       E2E_IMAGE: pingap-k8s:e2e
-      # Scheduled runs test the newest Pingap image instead of the pinned tag.
-      E2E_PINGAP_TAG: ${{ inputs.pingap-latest && 'latest' || '' }}
+      # E2E_PINGAP_TAG is set by the "Pingap image" step below.
       # Built below with the gha cache; e2e-up.sh only loads it into kind.
       E2E_SKIP_BUILD: "1"
       # Kept until teardown so a failure can be inspected in the next step.
       E2E_KEEP: "1"
-      # cert-manager (e2e tests 36, 37 and 40) on one job only: they skip on the other.
-      E2E_CERT_MANAGER: ${{ matrix.ipFamily == 'ipv4' && '1' || '0' }}
+      # cert-manager (e2e tests 36, 37 and 40) on one job only: they skip on the others.
+      E2E_CERT_MANAGER: ${{ matrix.ipFamily == 'ipv4' && matrix.tls == 'openssl' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -325,6 +338,32 @@ jobs:
             ipFamily: dual
           EOF
           echo "KIND_CONFIG=$RUNNER_TEMP/kind-dual-stack.yaml" >>"$GITHUB_ENV"
+
+      # The pinned tag (pingap.image.tag of the chart), or `latest` with pingap-latest;
+      # with `-rustls-full` (Pingap's rustls build) on the rustls job. The tag must
+      # exist: a missing one fails here, not in the cluster.
+      - name: Pingap image
+        env:
+          PINGAP_LATEST: ${{ inputs.pingap-latest && '1' || '' }}
+          TLS: ${{ matrix.tls }}
+        run: |
+          tag=""
+          [ -n "$PINGAP_LATEST" ] && tag=latest
+          if [ "$TLS" = rustls ]; then
+            if [ "$tag" = latest ]; then
+              tag=rustls-full
+            else
+              pinned=$(awk '/^[^ #]/{p=($1=="pingap:")} p && $1=="tag:"{gsub(/"/,"",$2); print $2; exit}' charts/pingap-k8s/values.yaml)
+              [ -n "$pinned" ] || { echo "no pingap.image.tag in charts/pingap-k8s/values.yaml" >&2; exit 1; }
+              tag="$pinned-rustls-full"
+            fi
+          fi
+          if [ -n "$tag" ]; then
+            docker buildx imagetools inspect "vicanso/pingap:$tag" >/dev/null \
+              || { echo "::error::vicanso/pingap:$tag does not exist" >&2; exit 1; }
+          fi
+          echo "Pingap image tag: ${tag:-pinned}"
+          echo "E2E_PINGAP_TAG=$tag" >>"$GITHUB_ENV"
 
       - name: e2e
         run: scripts/e2e-run.sh
