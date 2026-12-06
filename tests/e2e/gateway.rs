@@ -1,4 +1,4 @@
-//! The end-to-end tests 19–32 and 34–42 of the Gateway API provider, one test function each.
+//! The end-to-end tests 19–32 and 34–44 of the Gateway API provider, one test function each.
 //! Tests 36, 37 and 40 (certificates from cert-manager) skip unless scripts/e2e-up.sh installed
 //! cert-manager (`E2E_CERT_MANAGER=1`). Test 38 restarts the Pingap pods onto a generated
 //! server; test 39 swaps in the Experimental-channel HTTPRoute CRD and restores the
@@ -492,6 +492,18 @@ impl Front {
         path: &str,
         headers: &[&str],
     ) -> anyhow::Result<Resp> {
+        self.request("GET", port, host, path, headers).await
+    }
+
+    /// [`Front::get`] with another method (no body).
+    async fn request(
+        &self,
+        method: &str,
+        port: u16,
+        host: &str,
+        path: &str,
+        headers: &[&str],
+    ) -> anyhow::Result<Resp> {
         let mut cmd: Vec<String> = [
             "curl",
             "-s",
@@ -501,6 +513,8 @@ impl Front {
             "5",
             "-w",
             "\n%{http_code}",
+            "-X",
+            method,
             "--resolve",
         ]
         .iter()
@@ -4231,6 +4245,464 @@ async fn e2e_42_tls_and_tcp_routes() {
         .unwrap();
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------------------
+// 43. CORS filter
+// ---------------------------------------------------------------------------------------
+
+/// Route `t43` (backend httpbin) has two CORS rules. `/anything/c1` lets in
+/// `https://www.foo.com` and `https://*.bar.com` with credentials and fixed lists; a
+/// preflight from an origin that matches gets a 204 with the request's origin and the
+/// lists, one from another origin a 204 without `Access-Control-Allow-Origin`, and a GET
+/// reaches httpbin with the origin in the answer. `/anything/c2` allows every origin,
+/// method and header with credentials: the preflight answer echoes the requested method
+/// and headers, never `*`, and a GET without a preflight header gets no
+/// `Access-Control-Allow-Methods`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_43_cors() {
+    const T: &str = "e2e_43";
+    let Some(env) = Env::setup("e2e_43_cors").await else {
+        return;
+    };
+    let ns = env.app_namespace.clone();
+    let host = "t43.example.com";
+    let objs = [obj(GATEWAYS, &ns, "t43"), obj(ROUTES, &ns, "t43")];
+    ready(&env).await;
+    with_objects(&env, &objs, async {
+        let httpbin = json!([backend("httpbin", None)]);
+        let rules = json!([
+            { "matches": [prefix("/anything/c1")],
+              "filters": [{ "type": "CORS", "cors": {
+                  "allowOrigins": ["https://www.foo.com", "https://*.bar.com"],
+                  "allowMethods": ["GET", "OPTIONS"],
+                  "allowHeaders": ["x-header-1", "x-header-2"],
+                  "exposeHeaders": ["x-header-3"],
+                  "allowCredentials": true,
+                  "maxAge": 3600 } }],
+              "backendRefs": httpbin },
+            { "matches": [prefix("/anything/c2")],
+              "filters": [{ "type": "CORS", "cors": {
+                  "allowOrigins": ["*"],
+                  "allowMethods": ["*"],
+                  "allowHeaders": ["*"],
+                  "allowCredentials": true } }],
+              "backendRefs": httpbin },
+        ]);
+        apply(
+            &env,
+            &list(vec![
+                gateway(&ns, "t43", vec![http_listener("http", host)]),
+                route(&ns, "t43", json!([{ "name": "t43" }]), &[host], rules),
+            ]),
+        )
+        .await
+        .unwrap();
+        let r = wait_route(
+            &env,
+            &ns,
+            "t43",
+            "t43",
+            &[
+                ("Accepted", "True", "Accepted"),
+                ("ResolvedRefs", "True", "ResolvedRefs"),
+            ],
+        )
+        .await;
+        let parent = our_parent(&r, "t43").unwrap();
+        assert!(
+            cond(&parent["conditions"], "PartiallyInvalid").is_none(),
+            "{}",
+            show(&parent["conditions"])
+        );
+        let front = Front::new(&env).await.unwrap();
+        // A new upstream answers 503 until its first health check: wait for the backend.
+        front
+            .wait(
+                "route t43 served",
+                HTTP_PORT,
+                host,
+                "/anything/c1",
+                &["Origin: https://www.foo.com"],
+                |r| r.status == 200,
+            )
+            .await;
+        let options = |path: &'static str, headers: &'static [&'static str]| {
+            let front = &front;
+            async move {
+                front
+                    .request("OPTIONS", HTTP_PORT, host, path, headers)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Fixed lists, an origin matched by the wildcard (two labels in place of `*`).
+        let preflight = [
+            "Origin: https://xpto.www.bar.com",
+            "Access-Control-Request-Method: GET",
+            "Access-Control-Request-Headers: x-header-1",
+        ];
+        let r = wait_for("CORS preflight answered", TRAFFIC_WAIT, POLL, || async {
+            let r = front
+                .request("OPTIONS", HTTP_PORT, host, "/anything/c1", &preflight)
+                .await?;
+            if r.status == 204 && r.header("Access-Control-Allow-Origin").is_some() {
+                Ok(Some(r))
+            } else {
+                anyhow::bail!("last response: {} {:?}", r.short(), r.headers)
+            }
+        })
+        .await
+        .unwrap();
+        println!("[{T}] preflight c1: {} {:?}", r.status, r.headers);
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            Some("https://xpto.www.bar.com")
+        );
+        assert_eq!(
+            r.header("Access-Control-Allow-Methods"),
+            Some("GET, OPTIONS")
+        );
+        assert_eq!(
+            r.header("Access-Control-Allow-Headers"),
+            Some("x-header-1, x-header-2")
+        );
+        assert_eq!(
+            r.header("Access-Control-Expose-Headers"),
+            Some("x-header-3")
+        );
+        assert_eq!(r.header("Access-Control-Max-Age"), Some("3600"));
+        assert_eq!(r.header("Access-Control-Allow-Credentials"), Some("true"));
+
+        // An origin that is not allowed: a 204 without CORS headers.
+        let r = options(
+            "/anything/c1",
+            &[
+                "Origin: https://foobar.com",
+                "Access-Control-Request-Method: GET",
+            ],
+        )
+        .await;
+        println!(
+            "[{T}] preflight c1 from foobar.com: {} {:?}",
+            r.status, r.headers
+        );
+        assert_eq!(r.status, 204, "{}", r.short());
+        assert_eq!(r.header("Access-Control-Allow-Origin"), None);
+
+        // A request reaches httpbin and gets the origin back.
+        let r = front
+            .get(
+                HTTP_PORT,
+                host,
+                "/anything/c1",
+                &["Origin: https://www.foo.com"],
+            )
+            .await
+            .unwrap();
+        println!(
+            "[{T}] GET c1: {} {:?}",
+            r.status,
+            r.header("Access-Control-Allow-Origin")
+        );
+        assert_eq!(r.status, 200, "{}", r.short());
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            Some("https://www.foo.com")
+        );
+        assert_eq!(r.header("Access-Control-Allow-Credentials"), Some("true"));
+        let r = front
+            .get(
+                HTTP_PORT,
+                host,
+                "/anything/c1",
+                &["Origin: https://foobar.com"],
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200, "{}", r.short());
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            None,
+            "{:?}",
+            r.headers
+        );
+
+        // Wildcards with credentials: the method and headers of the preflight are echoed.
+        let r = options(
+            "/anything/c2",
+            &[
+                "Origin: https://other.foo.com",
+                "Access-Control-Request-Method: PUT",
+                "Access-Control-Request-Headers: x-header-1, x-header-2",
+            ],
+        )
+        .await;
+        println!("[{T}] preflight c2: {} {:?}", r.status, r.headers);
+        assert_eq!(r.status, 204, "{}", r.short());
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            Some("https://other.foo.com")
+        );
+        assert_eq!(r.header("Access-Control-Allow-Methods"), Some("PUT"));
+        assert_eq!(
+            r.header("Access-Control-Allow-Headers"),
+            Some("x-header-1, x-header-2")
+        );
+        assert_eq!(r.header("Access-Control-Allow-Credentials"), Some("true"));
+        assert_eq!(r.header("Access-Control-Max-Age"), Some("5"));
+
+        let r = options(
+            "/anything/c2",
+            &[
+                "Origin: https://other.foo.com",
+                "Access-Control-Request-Method: DELETE",
+            ],
+        )
+        .await;
+        println!(
+            "[{T}] preflight c2 without request headers: {} {:?}",
+            r.status, r.headers
+        );
+        assert_eq!(r.status, 204, "{}", r.short());
+        assert_eq!(r.header("Access-Control-Allow-Methods"), Some("DELETE"));
+        assert_eq!(r.header("Access-Control-Allow-Headers"), None);
+
+        let r = front
+            .get(
+                HTTP_PORT,
+                host,
+                "/anything/c2",
+                &["Origin: https://other.foo.com"],
+            )
+            .await
+            .unwrap();
+        println!("[{T}] GET c2: {} {:?}", r.status, r.headers);
+        assert_eq!(r.status, 200, "{}", r.short());
+        assert_eq!(
+            r.header("Access-Control-Allow-Origin"),
+            Some("https://other.foo.com")
+        );
+        assert_eq!(r.header("Access-Control-Allow-Credentials"), Some("true"));
+        assert_eq!(r.header("Access-Control-Allow-Methods"), None);
+        assert_eq!(r.header("Access-Control-Allow-Headers"), None);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------
+// 44: client certificate validation (spec.tls.frontend)
+// ---------------------------------------------------------------------------------------
+
+/// A test CA (rcgen) and a client certificate it signed: `(ca, cert, key)` PEM.
+fn client_certs(name: &str) -> (String, String, String) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
+        IsCa, KeyPair, KeyUsagePurpose,
+    };
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.distinguished_name
+        .push(DnType::CommonName, "pingap-k8s e2e client CA");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
+    let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf.distinguished_name.push(DnType::CommonName, name);
+    leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let key = KeyPair::generate().unwrap();
+    let cert = leaf.signed_by(&key, &ca).unwrap();
+    (ca.pem(), cert.pem(), key.serialize_pem())
+}
+
+/// The HTTP status of a GET of `https://<host>:<port>/hostname` from the client pod,
+/// with the client certificate in `/tmp/e2e-t44.crt` and `.key` when `with_cert`; 0 when
+/// the TLS handshake fails.
+async fn mtls_status(front: &Front, port: u16, host: &str, with_cert: bool) -> anyhow::Result<u16> {
+    let mut cmd: Vec<String> = [
+        "curl",
+        "-s",
+        "-k",
+        "-m",
+        "5",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if with_cert {
+        cmd.extend(["--cert", "/tmp/e2e-t44.crt", "--key", "/tmp/e2e-t44.key"].map(String::from));
+    }
+    cmd.push("--resolve".into());
+    cmd.push(front.resolve(host, port));
+    cmd.push(format!("https://{host}:{port}/hostname"));
+    let out = front
+        .kubectl
+        .exec(&front.namespace, &front.pod, None, &cmd)
+        .await?;
+    Ok(out.stdout.trim().parse().unwrap_or(0))
+}
+
+/// Gateway `t44` has an HTTPS listener on [`GENERATED_PORT`] (a generated server) and
+/// `spec.tls.frontend.default.validation` with the test CA in ConfigMap `t44-ca`. The
+/// controller writes the CA into the server's `tls_client_ca`; once Pingap restarted, a
+/// client without a certificate is refused in the TLS handshake and one with a
+/// certificate of the CA gets 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_44_frontend_client_certificate_validation() {
+    const T: &str = "e2e_44";
+    let Some(env) = Env::setup("e2e_44_frontend_client_certificate_validation").await else {
+        return;
+    };
+    let ns = env.app_namespace.clone();
+    let host = "t44.example.com";
+    let server = format!("k8s-https-{GENERATED_PORT}");
+    let key = format!("{}/servers/{server}.toml", env.etcd.prefix());
+    let objs = [
+        obj("secret", &ns, "t44-tls"),
+        obj("configmap", &ns, "t44-ca"),
+        obj(GATEWAYS, &ns, "t44"),
+        obj(ROUTES, &ns, "t44"),
+    ];
+    ready(&env).await;
+    with_objects(&env, &objs, async {
+        let (ca, cert, client_key) = client_certs("t44-client");
+        apply_tls_secret(&env, &ns, "t44-tls", host).await.unwrap();
+        let mut gw = gateway(
+            &ns,
+            "t44",
+            vec![json!({
+                "name": "mtls", "port": GENERATED_PORT, "protocol": "HTTPS", "hostname": host,
+                "tls": { "mode": "Terminate", "certificateRefs": [{ "name": "t44-tls" }] },
+            })],
+        );
+        gw["spec"]["tls"] = json!({ "frontend": { "default": { "validation": {
+            "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "t44-ca" }],
+        }}}});
+        apply(
+            &env,
+            &list(vec![
+                json!({
+                    "apiVersion": "v1", "kind": "ConfigMap",
+                    "metadata": { "name": "t44-ca", "namespace": ns },
+                    "data": { "ca.crt": ca },
+                }),
+                gw,
+                route(
+                    &ns,
+                    "t44",
+                    json!([{ "name": "t44" }]),
+                    &[host],
+                    json!([{ "backendRefs": [backend("echo", None)] }]),
+                ),
+            ]),
+        )
+        .await
+        .unwrap();
+        let pending = wait_gateway(&env, &ns, "t44", "listener mtls pending", |g| {
+            listener_cond_is(g, "mtls", "Accepted", "True", "Accepted")
+                && listener_cond_is(g, "mtls", "ResolvedRefs", "True", "ResolvedRefs")
+                && listener_cond_is(g, "mtls", "Programmed", "False", "Pending")
+        })
+        .await;
+        println!(
+            "[{T}] pending: {}",
+            show(&listener(&pending, "mtls").unwrap()["conditions"])
+        );
+        let stored = wait_for(
+            "server with the client CA stored",
+            STATUS_WAIT,
+            POLL,
+            || async {
+                match env.etcd.get(&key).await? {
+                    Some(kv)
+                        if kv.value.contains("tls_client_ca") && kv.value.contains("locations") =>
+                    {
+                        Ok(Some(kv.value))
+                    }
+                    other => anyhow::bail!("{key}: {other:?}"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(stored.contains("tls_client_auth = \"require\""), "{stored}");
+
+        // Pingap binds the server, with its TLS settings, when it starts.
+        k8s::rollout_restart(&env.client, &env.namespace, &env.pingap_deployment)
+            .await
+            .unwrap();
+        k8s::wait_deployment_rolled_out(
+            &env.client,
+            &env.namespace,
+            &env.pingap_deployment,
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+        wait_obj_for(
+            &env,
+            "listener mtls programmed",
+            Duration::from_secs(180),
+            GATEWAYS,
+            Some(&ns),
+            "t44",
+            |g| listener_cond_is(g, "mtls", "Programmed", "True", "Programmed"),
+        )
+        .await
+        .unwrap();
+
+        let front = Front::new(&env).await.unwrap();
+        for (file, pem) in [
+            ("/tmp/e2e-t44.crt", &cert),
+            ("/tmp/e2e-t44.key", &client_key),
+        ] {
+            let out = front
+                .kubectl
+                .exec_stdin(
+                    &front.namespace,
+                    &front.pod,
+                    None,
+                    &["sh", "-c", &format!("cat > {file}")],
+                    pem.as_bytes(),
+                )
+                .await
+                .unwrap();
+            assert!(out.success, "{}", out.stderr);
+        }
+        wait_for(
+            "client with a certificate gets 200",
+            TRAFFIC_WAIT,
+            POLL,
+            || async {
+                match mtls_status(&front, GENERATED_PORT, host, true).await? {
+                    200 => Ok(Some(())),
+                    status => anyhow::bail!("status {status}"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let without = mtls_status(&front, GENERATED_PORT, host, false)
+            .await
+            .unwrap();
+        println!("[{T}] without a certificate: {without}");
+        assert_eq!(without, 0, "a client without a certificate must be refused");
+    })
+    .await;
+
+    wait_for("generated server deleted", STATUS_WAIT, POLL, || async {
+        match env.etcd.get(&key).await? {
+            None => Ok(Some(())),
+            Some(kv) => anyhow::bail!("{key} still stored: {}", kv.value),
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(test)]

@@ -22,9 +22,15 @@
 //!
 //! **CORS.** The `cors` plugin with `allow_origins` patterns, so the response carries
 //! the request's own `Origin` (or none for an origin that is not allowed; a preflight
-//! from one gets a 204 without CORS headers). Pingap cannot echo the requested method
-//! or headers: with `allowCredentials`, a `*` in `allowMethods` becomes the list of
-//! every method, and a `*` in `allowHeaders` or `exposeHeaders` drops the rule.
+//! from one gets a 204 without CORS headers). With `allowCredentials`, a `*` in
+//! `allowMethods` or `allowHeaders` must echo the preflight's
+//! `Access-Control-Request-Method` / `-Headers`, which the `cors` plugin cannot do: the
+//! locations of the rule then come in variants that require those request headers
+//! (`match_headers` without a value), each with a `response_headers` plugin that sets
+//! the answer header to the request value (`$http_...`), tried before the variant that
+//! requires none, which removes the answer header ([`cors_variants`]). A `*` in
+//! `exposeHeaders` with `allowCredentials` sends no `Access-Control-Expose-Headers` (only
+//! the CORS-safelisted response headers are exposed).
 //!
 //! **Mirrors.** One `mirror` plugin per RequestMirror filter, sending a copy of every
 //! request (bodies up to 1 MiB) to the Service's cluster DNS name and port, where
@@ -168,11 +174,78 @@ pub fn location_options(rule: &HttpRouteRules) -> Result<LocationOptions, String
     Ok(out)
 }
 
-/// The `cors` plugin of a CORS filter; `None` when no origin is allowed (nothing to
-/// add to any response).
-pub fn cors_plugin(
-    cors: &HttpRouteRulesFiltersCors,
-) -> Result<Option<(String, PluginEntry)>, String> {
+/// What a CORS filter becomes: the `cors` plugin and, when the preflight answer has to
+/// echo a request header, the location variants that do it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cors {
+    pub plugin: (String, PluginEntry),
+    /// Empty when nothing is echoed. Otherwise one location per match and variant, in
+    /// this order (most required headers first); the last variant requires none.
+    pub variants: Vec<CorsVariant>,
+}
+
+/// A location variant of a rule with a CORS filter: the request headers it requires
+/// (present, any value) and its `response_headers` plugin, which runs after the `cors`
+/// plugin, on its preflight answer as well (`always`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CorsVariant {
+    pub present: Vec<String>,
+    pub plugin: (String, PluginEntry),
+}
+
+/// A preflight request header and the answer header that echoes it.
+type Echo = (&'static str, &'static str);
+const ECHO_METHOD: Echo = (
+    "access-control-request-method",
+    "access-control-allow-methods",
+);
+const ECHO_HEADERS: Echo = (
+    "access-control-request-headers",
+    "access-control-allow-headers",
+);
+
+/// The location variants that echo `echo`: one for every subset of the request headers,
+/// larger subsets first. A variant requires its request headers, sets their answer
+/// headers to the request values (`$http_<name>`) and removes the answer headers of the
+/// others, which a request without them must not get.
+fn cors_variants(echo: &[Echo]) -> Vec<CorsVariant> {
+    let full: u32 = (1 << echo.len()) - 1;
+    let mut masks: Vec<u32> = (0..=full).collect();
+    masks.sort_by_key(|m| (std::cmp::Reverse(m.count_ones()), std::cmp::Reverse(*m)));
+    masks
+        .into_iter()
+        .map(|mask| {
+            let mut present = Vec::new();
+            let mut set = Vec::new();
+            let mut remove = Vec::new();
+            for (i, (request, answer)) in echo.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    present.push((*request).to_string());
+                    let var = request.replace('-', "_");
+                    set.push(toml::Value::String(format!("{answer}:$http_{var}")));
+                } else {
+                    remove.push(toml::Value::String((*answer).to_string()));
+                }
+            }
+            let mut fields = toml::Table::new();
+            fields.insert("always".into(), toml::Value::Boolean(true));
+            if !remove.is_empty() {
+                fields.insert("remove_headers".into(), toml::Value::Array(remove));
+            }
+            if !set.is_empty() {
+                fields.insert("set_headers".into(), toml::Value::Array(set));
+            }
+            CorsVariant {
+                present,
+                plugin: plugin("response_headers", fields),
+            }
+        })
+        .collect()
+}
+
+/// The `cors` plugin of a CORS filter and its location variants; `None` when no origin
+/// is allowed (nothing to add to any response).
+pub fn cors_plugin(cors: &HttpRouteRulesFiltersCors) -> Result<Option<Cors>, String> {
     let credentials = cors.allow_credentials.unwrap_or(false);
     let origins = cors.allow_origins.as_deref().unwrap_or_default();
     if origins.is_empty() {
@@ -200,9 +273,12 @@ pub fn cors_plugin(
             methods.push(method);
         }
     }
+    let mut echo: Vec<Echo> = Vec::new();
     let allow_methods = if methods.contains(&"*") {
-        // With credentials a browser takes `*` for a method named "*".
+        // With credentials a browser takes `*` for a method named "*": the requested
+        // method is echoed (the variants replace or remove this list).
         if credentials {
+            echo.push(ECHO_METHOD);
             METHODS.join(", ")
         } else {
             "*".to_string()
@@ -215,16 +291,11 @@ pub fn cors_plugin(
         methods.join(", ")
     };
 
-    let header_list = |names: Option<&Vec<String>>, field: &str| -> Result<String, String> {
+    // A header list, and whether it is the wildcard.
+    let header_list = |names: Option<&Vec<String>>| -> Result<(String, bool), String> {
         let mut out: Vec<String> = Vec::new();
         for name in names.into_iter().flatten() {
-            if name == "*" {
-                if credentials {
-                    return Err(format!(
-                        "CORS {field} \"*\" with allowCredentials is not supported"
-                    ));
-                }
-            } else {
+            if name != "*" {
                 super::translate::check_token(name, "CORS header name")?;
             }
             if !out.iter().any(|n| n.eq_ignore_ascii_case(name)) {
@@ -232,12 +303,22 @@ pub fn cors_plugin(
             }
         }
         if out.iter().any(|n| n == "*") {
-            return Ok("*".into());
+            return Ok(("*".into(), true));
         }
-        Ok(out.join(", "))
+        Ok((out.join(", "), false))
     };
-    let allow_headers = header_list(cors.allow_headers.as_ref(), "allowHeaders")?;
-    let expose_headers = header_list(cors.expose_headers.as_ref(), "exposeHeaders")?;
+    let (mut allow_headers, any_header) = header_list(cors.allow_headers.as_ref())?;
+    if any_header && credentials {
+        // Echoed by the variants.
+        echo.push(ECHO_HEADERS);
+        allow_headers.clear();
+    }
+    let (mut expose_headers, expose_any) = header_list(cors.expose_headers.as_ref())?;
+    if expose_any && credentials {
+        // `*` must not be sent with credentials, and the names of the response headers
+        // are not known in advance: only the CORS-safelisted ones are exposed.
+        expose_headers.clear();
+    }
     let max_age = cors.max_age.unwrap_or(5);
     if max_age < 1 {
         return Err(format!("CORS maxAge {max_age} is not supported"));
@@ -259,7 +340,15 @@ pub fn cors_plugin(
         fields.insert("expose_headers".into(), toml::Value::String(expose_headers));
     }
     fields.insert("max_age".into(), toml::Value::String(format!("{max_age}s")));
-    Ok(Some(plugin("cors", fields)))
+    let variants = if echo.is_empty() {
+        Vec::new()
+    } else {
+        cors_variants(&echo)
+    };
+    Ok(Some(Cors {
+        plugin: plugin("cors", fields),
+        variants,
+    }))
 }
 
 /// A Gateway API CORS origin (`<scheme>://<host>[:<port>]`, the host possibly `*` or
@@ -651,7 +740,7 @@ mod tests {
 
     #[test]
     fn cors_origins() {
-        let (_, p) = cors_plugin(&cors(json!({
+        let Cors { plugin: (_, p), .. } = cors_plugin(&cors(json!({
             "allowOrigins": ["https://www.foo.com", "https://*.bar.com", "http://a.test:8080"]
         })))
         .unwrap()
@@ -673,14 +762,15 @@ mod tests {
         assert!(lets_in(&o[2], "http://a.test:8080"));
         assert!(!lets_in(&o[2], "http://a.test"));
 
-        let (_, p) = cors_plugin(&cors(json!({"allowOrigins": ["https://*"]})))
-            .unwrap()
-            .unwrap();
+        let Cors { plugin: (_, p), .. } =
+            cors_plugin(&cors(json!({"allowOrigins": ["https://*"]})))
+                .unwrap()
+                .unwrap();
         let o = origins(&p.fields);
         assert!(lets_in(&o[0], "https://any.example"));
         assert!(!lets_in(&o[0], "http://any.example"));
 
-        let (_, p) = cors_plugin(&cors(json!({"allowOrigins": ["*"]})))
+        let Cors { plugin: (_, p), .. } = cors_plugin(&cors(json!({"allowOrigins": ["*"]})))
             .unwrap()
             .unwrap();
         let o = origins(&p.fields);
@@ -704,7 +794,7 @@ mod tests {
 
     #[test]
     fn cors_fields() {
-        let (_, p) = cors_plugin(&cors(json!({
+        let Cors { plugin: (_, p), .. } = cors_plugin(&cors(json!({
             "allowOrigins": ["https://www.foo.com"],
             "allowMethods": ["GET", "OPTIONS"],
             "allowHeaders": ["x-header-1", "x-header-2"],
@@ -722,7 +812,7 @@ mod tests {
         assert_eq!(f["max_age"].as_str(), Some("3600s"));
 
         // Defaults: safelisted methods, 5 seconds, no credentials, no header lists.
-        let (_, p) = cors_plugin(&cors(json!({"allowOrigins": ["*"]})))
+        let Cors { plugin: (_, p), .. } = cors_plugin(&cors(json!({"allowOrigins": ["*"]})))
             .unwrap()
             .unwrap();
         let f = &p.fields;
@@ -733,7 +823,7 @@ mod tests {
         assert!(!f.contains_key("expose_headers"));
 
         // Wildcards without credentials stay wildcards.
-        let (_, p) = cors_plugin(&cors(json!({
+        let Cors { plugin: (_, p), .. } = cors_plugin(&cors(json!({
             "allowOrigins": ["*"], "allowMethods": ["*"], "allowHeaders": ["*"], "exposeHeaders": ["*"],
         })))
         .unwrap()
@@ -743,23 +833,153 @@ mod tests {
         assert_eq!(f["allow_headers"].as_str(), Some("*"));
         assert_eq!(f["expose_headers"].as_str(), Some("*"));
 
-        // With credentials: every method; header wildcards cannot be honored.
-        let (_, p) = cors_plugin(&cors(json!({
-            "allowOrigins": ["*"], "allowMethods": ["*"], "allowCredentials": true,
+        // No wildcard, or no credentials: no variants.
+        for value in [
+            json!({"allowOrigins": ["*"], "allowMethods": ["GET"], "allowHeaders": ["x-a"],
+                   "allowCredentials": true}),
+            json!({"allowOrigins": ["*"], "allowMethods": ["*"], "allowHeaders": ["*"]}),
+        ] {
+            assert!(
+                cors_plugin(&cors(value.clone()))
+                    .unwrap()
+                    .unwrap()
+                    .variants
+                    .is_empty(),
+                "{value}"
+            );
+        }
+        assert!(cors_plugin(&cors(json!({"allowOrigins": ["*"], "maxAge": 0}))).is_err());
+    }
+
+    /// The `response_headers` plugin of a variant: (always, set_headers, remove_headers).
+    fn variant_plugin(v: &CorsVariant) -> (bool, Vec<String>, Vec<String>) {
+        let f = &v.plugin.1.fields;
+        let list = |key: &str| -> Vec<String> {
+            f.get(key)
+                .and_then(toml::Value::as_array)
+                .map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(v.plugin.1.category, "response_headers");
+        (
+            f["always"].as_bool().unwrap(),
+            list("set_headers"),
+            list("remove_headers"),
+        )
+    }
+
+    #[test]
+    fn cors_wildcards_with_credentials_echo_the_request() {
+        // Methods and headers: four variants, both, method, headers, none.
+        let c = cors_plugin(&cors(json!({
+            "allowOrigins": ["*"], "allowMethods": ["*"], "allowHeaders": ["*"],
+            "exposeHeaders": ["*"], "allowCredentials": true,
+        })))
+        .unwrap()
+        .unwrap();
+        let f = &c.plugin.1.fields;
+        assert_eq!(f["allow_origins"].as_array().unwrap().len(), 1);
+        assert_eq!(f["allow_credentials"].as_bool(), Some(true));
+        // Replaced or removed by every variant.
+        assert_eq!(
+            f["allow_methods"].as_str(),
+            Some("GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH")
+        );
+        assert!(!f.contains_key("allow_headers"));
+        // `*` cannot be sent with credentials.
+        assert!(!f.contains_key("expose_headers"));
+        assert_eq!(f["max_age"].as_str(), Some("5s"));
+
+        let method = "access-control-request-method";
+        let headers = "access-control-request-headers";
+        let allow_methods = "access-control-allow-methods";
+        let allow_headers = "access-control-allow-headers";
+        let echo_methods = format!("{allow_methods}:$http_access_control_request_method");
+        let echo_headers = format!("{allow_headers}:$http_access_control_request_headers");
+        let present: Vec<Vec<&str>> = c
+            .variants
+            .iter()
+            .map(|v| v.present.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            present,
+            vec![vec![method, headers], vec![headers], vec![method], vec![]]
+        );
+        let plugins: Vec<_> = c.variants.iter().map(variant_plugin).collect();
+        assert_eq!(
+            plugins[0],
+            (
+                true,
+                vec![echo_methods.clone(), echo_headers.clone()],
+                vec![]
+            )
+        );
+        assert_eq!(
+            plugins[1],
+            (true, vec![echo_headers], vec![allow_methods.to_string()])
+        );
+        assert_eq!(
+            plugins[2],
+            (true, vec![echo_methods], vec![allow_headers.to_string()])
+        );
+        assert_eq!(
+            plugins[3],
+            (
+                true,
+                vec![],
+                vec![allow_methods.to_string(), allow_headers.to_string()]
+            )
+        );
+        // Plugins are named after their content: four different ones.
+        let names: std::collections::BTreeSet<_> =
+            c.variants.iter().map(|v| v.plugin.0.clone()).collect();
+        assert_eq!(names.len(), 4);
+
+        // Headers only: the method list stays, two variants.
+        let c = cors_plugin(&cors(json!({
+            "allowOrigins": ["https://a.test"], "allowMethods": ["GET", "PUT"],
+            "allowHeaders": ["*"], "allowCredentials": true, "maxAge": 60,
         })))
         .unwrap()
         .unwrap();
         assert_eq!(
-            p.fields["allow_methods"].as_str(),
-            Some("GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH")
+            c.plugin.1.fields["allow_methods"].as_str(),
+            Some("GET, PUT")
         );
-        for field in ["allowHeaders", "exposeHeaders"] {
-            let e = cors_plugin(&cors(json!({
-                "allowOrigins": ["*"], field: ["*"], "allowCredentials": true,
-            })))
-            .unwrap_err();
-            assert!(e.contains(field), "{e}");
-        }
+        assert_eq!(c.plugin.1.fields["max_age"].as_str(), Some("60s"));
+        assert_eq!(c.variants.len(), 2);
+        assert_eq!(c.variants[0].present, vec![headers]);
+        assert!(c.variants[1].present.is_empty());
+        assert_eq!(
+            variant_plugin(&c.variants[1]).2,
+            vec![allow_headers.to_string()]
+        );
+
+        // Methods only.
+        let c = cors_plugin(&cors(json!({
+            "allowOrigins": ["*"], "allowMethods": ["*"], "allowCredentials": true,
+        })))
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.variants.len(), 2);
+        assert_eq!(c.variants[0].present, vec![method]);
+        assert_eq!(
+            variant_plugin(&c.variants[1]).2,
+            vec![allow_methods.to_string()]
+        );
+
+        // exposeHeaders `*` alone with credentials: no header, no variants.
+        let c = cors_plugin(&cors(json!({
+            "allowOrigins": ["*"], "exposeHeaders": ["*"], "allowCredentials": true,
+        })))
+        .unwrap()
+        .unwrap();
+        assert!(!c.plugin.1.fields.contains_key("expose_headers"));
+        assert!(c.variants.is_empty());
+    }
+
+    #[test]
+    fn cors_invalid_values() {
         assert!(
             cors_plugin(&cors(
                 json!({"allowOrigins": ["*"], "allowMethods": ["BREW"]})

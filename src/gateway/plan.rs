@@ -15,7 +15,9 @@
 //!    plugin is deferred too (a stored version is kept, a new one waits);
 //! 3. set the owned part of every stored server's `locations`: each server lists its live
 //!    generated locations, highest weight first; other servers lose every owned name.
-//!    Generated servers (`k8s-`) are written whole when new or when their settings
+//!    Each server gets the client certificate validation its HTTPS listeners ask for
+//!    (`tls_client_ca`, `tls_client_auth`), or loses the provider's; one set by hand is
+//!    kept ([`render::replace_owned_client_auth`]). Generated servers (`k8s-`) are written whole when new or when their settings
 //!    changed, with their locations, and deleted when no longer wanted. Streams the
 //!    same way: the provider's `sni_routes` entries and `upstream` of every stored
 //!    stream are set ([`render::replace_owned_stream_targets`]), generated streams are
@@ -393,23 +395,37 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
             }
         };
         let wanted = wanted_of(server);
-        match render::replace_owned_locations(&entry.value, server, &wanted) {
-            Ok(Some(updated)) => {
-                for name in wanted.iter().filter(|n| !current.contains(n)) {
-                    step.require(keys.of(&stored.locations, "locations", name));
-                }
-                step.push(Op::Put {
-                    key: entry.key.clone(),
-                    value: updated,
-                    expect: Expect::ModRevision(entry.mod_revision),
-                });
-            }
-            Ok(None) => {}
+        let updated = match render::replace_owned_locations(&entry.value, server, &wanted) {
+            Ok(updated) => updated,
             Err(e) => {
                 warn!(server, error = %e, "can not update the locations of a server");
                 listed = None;
                 continue;
             }
+        };
+        if updated.is_some() {
+            for name in wanted.iter().filter(|n| !current.contains(n)) {
+                step.require(keys.of(&stored.locations, "locations", name));
+            }
+        }
+        // The client certificate validation of its HTTPS listeners (generated servers
+        // that are not rewritten have it already).
+        let value = updated.as_deref().unwrap_or(&entry.value);
+        let client_auth = desired.server_client_auth.get(server);
+        let updated = match render::replace_owned_client_auth(value, server, client_auth, written) {
+            Ok(Some(with_auth)) => Some(with_auth),
+            Ok(None) => updated,
+            Err(e) => {
+                warn!(server, error = %e, "can not update the client certificate validation of a server");
+                updated
+            }
+        };
+        if let Some(updated) = updated {
+            step.push(Op::Put {
+                key: entry.key.clone(),
+                value: updated,
+                expect: Expect::ModRevision(entry.mod_revision),
+            });
         }
         if let Some(listed) = &mut listed {
             listed.extend(wanted);
@@ -1543,6 +1559,7 @@ mod tests {
             port,
             tls,
             listen: "[::]".into(),
+            client_auth: None,
         }
     }
 
@@ -1636,5 +1653,90 @@ mod tests {
             render::server_written_at(value, "k8s-http-8081").map(|t| t.to_string()),
             Some("2026-11-15T10:00:01Z".to_string())
         );
+    }
+
+    fn client_auth(ca: &str) -> crate::gateway::model::ClientAuth {
+        crate::gateway::model::ClientAuth {
+            ca: ca.into(),
+            optional: false,
+        }
+    }
+
+    #[test]
+    fn hand_made_server_gets_and_loses_the_client_ca() {
+        let mut fake = Fake::new();
+        fake.put(
+            "servers",
+            "https",
+            "# hand-made\n[servers.https]\naddr = \"0.0.0.0:443\"\nglobal_certificates = true\n",
+        );
+        let mut case = Case::new();
+        case.desired
+            .server_client_auth
+            .insert("https".into(), client_auth("PEM-A\n"));
+        let plan = case.converge(&mut fake);
+        assert_eq!(whats(&plan), vec!["servers"]);
+        let server = fake.get("servers", "https").unwrap().clone();
+        assert!(server.starts_with("# hand-made\n"), "{server}");
+        assert!(server.contains("tls_client_auth = \"require\""), "{server}");
+        assert!(
+            render::client_auth_written_at(&server, "https").is_some(),
+            "{server}"
+        );
+
+        // Another CA: rewritten.
+        case.desired
+            .server_client_auth
+            .insert("https".into(), client_auth("PEM-B\n"));
+        case.converge(&mut fake);
+        let server = fake.get("servers", "https").unwrap().clone();
+        assert!(server.contains("PEM-B"), "{server}");
+
+        // No longer wanted: removed, the rest kept.
+        Case::new().converge(&mut fake);
+        let server = fake.get("servers", "https").unwrap().clone();
+        assert!(!server.contains("tls_client"), "{server}");
+        assert!(server.contains("global_certificates = true"), "{server}");
+    }
+
+    #[test]
+    fn client_ca_set_by_hand_is_kept() {
+        let mut fake = Fake::new();
+        let hand = "[servers.https]\naddr = \"0.0.0.0:443\"\nglobal_certificates = true\n\
+                    tls_client_ca = \"/etc/ca.pem\"\n";
+        fake.put("servers", "https", hand);
+        let plan = Case::new().converge(&mut fake);
+        assert!(plan.steps.is_empty(), "{plan:?}");
+        let mut case = Case::new();
+        case.desired
+            .server_client_auth
+            .insert("https".into(), client_auth("PEM-A\n"));
+        case.converge(&mut fake);
+        assert_eq!(fake.get("servers", "https").unwrap(), hand);
+    }
+
+    #[test]
+    fn generated_server_client_ca_change_rewrites_it() {
+        let mut fake = Fake::new();
+        let mut case = Case::new();
+        let mut server = generated(8443, true);
+        server.client_auth = Some(client_auth("PEM-A\n"));
+        case.desired.servers.insert("k8s-https-8443".into(), server);
+        case.desired
+            .server_client_auth
+            .insert("k8s-https-8443".into(), client_auth("PEM-A\n"));
+        case.converge(&mut fake);
+        let stored = fake.get("servers", "k8s-https-8443").unwrap().clone();
+        assert!(stored.contains("PEM-A"), "{stored}");
+        case.desired
+            .servers
+            .get_mut("k8s-https-8443")
+            .unwrap()
+            .client_auth = None;
+        case.desired.server_client_auth.clear();
+        let plan = case.converge(&mut fake);
+        assert_eq!(whats(&plan), vec!["servers"]);
+        let stored = fake.get("servers", "k8s-https-8443").unwrap();
+        assert!(!stored.contains("tls_client"), "{stored}");
     }
 }

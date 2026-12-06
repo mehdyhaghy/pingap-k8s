@@ -110,7 +110,7 @@ The chart validates values against `values.schema.json` (unknown keys are reject
 | Object | Notes |
 |---|---|
 | ServiceAccount | used only by the controller |
-| Role + RoleBinding **per namespace** | `get/list/watch` on `services` and `endpointslices`. Namespaces come from `rbac.namespaces`, `gateway.namespaces` (with `gateway.enabled`) and every namespace in `config.upstreams` (`rbac.fromConfig: true`). With `events.enabled`, also `create/patch` on `events.k8s.io` `events` there and in the release namespace. With `gateway.enabled`, also `get/list/watch` on `secrets` (listener certificates, limited by `gateway.secretNames`) and `configmaps` (BackendTLSPolicy CA bundles, limited by `gateway.configMapNames`) in `gateway.namespaces`. |
+| Role + RoleBinding **per namespace** | `get/list/watch` on `services` and `endpointslices`. Namespaces come from `rbac.namespaces`, `gateway.namespaces` (with `gateway.enabled`) and every namespace in `config.upstreams` (`rbac.fromConfig: true`). With `events.enabled`, also `create/patch` on `events.k8s.io` `events` there and in the release namespace. With `gateway.enabled`, also `get/list/watch` on `secrets` (listener certificates, limited by `gateway.secretNames`) and `configmaps` (BackendTLSPolicy and Gateway client validation CA bundles, limited by `gateway.configMapNames`) in `gateway.namespaces`. |
 | ClusterRole + ClusterRoleBinding | only with `gateway.enabled`: `get/list/watch` on `gatewayclasses`, `gateways`, `listenersets`, `httproutes`, `grpcroutes`, `referencegrants` and `backendtlspolicies` (with `gateway.l4Routes` also `tlsroutes` and `tcproutes`); `patch` on the `/status` of all of them but `referencegrants`; `list/watch` on `namespaces`. Nothing else. |
 | GatewayClass | only with `gateway.enabled` (`gateway.className`, default `pingap`) |
 | ConfigMap | the controller config, rendered as TOML from `config` (or a Secret with `config.useSecret: true`) |
@@ -468,9 +468,17 @@ Details and limits:
   `Accepted=False` (`UnsupportedValue`), since Pingap retries at once.
 - **Mirrors** go to the Service's cluster DNS name (bodies up to 1 MiB; several per rule;
   `percent` and `fraction` honored).
-- **CORS** with `allowCredentials`: a `*` in `allowMethods` becomes the full method list, and a
-  `*` in `allowHeaders` or `exposeHeaders` drops the rule. `HTTPRouteCORS` is therefore not
-  claimed as a supported feature.
+- **CORS** becomes Pingap's `cors` plugin (`allow_origins`, so `Access-Control-Allow-Origin` is
+  the request's own origin, never `*`). An origin like `https://*.example.com` matches any number
+  of labels in place of the `*`; a missing port and the default port of the scheme are the same.
+  A preflight is answered with 204 by Pingap, without CORS headers for an origin that is not
+  allowed. `maxAge` defaults to 5 seconds. With `allowCredentials`, a `*` in `allowMethods` or
+  `allowHeaders` echoes the preflight's `Access-Control-Request-Method` / `-Headers`: the rule's
+  locations come in variants that require those request headers (`match_headers` without a
+  value), each with a `response_headers` plugin that copies them; a request without them gets
+  no `Access-Control-Allow-Methods` / `-Headers`. A `*` in `exposeHeaders` with
+  `allowCredentials` sends no `Access-Control-Expose-Headers`, so only the CORS-safelisted
+  response headers are exposed.
 - **h2c backends**: HTTPRoute backends whose Service port has the `appProtocol`
   `kubernetes.io/h2c` (or `grpc`) are reached over HTTP/2 cleartext, up to 100 streams per
   connection (see [GRPCRoute](#grpcroute)).
@@ -739,6 +747,30 @@ rules:
   A pod that leaves `addrs` (scale-down, rollout) loses its sessions: affinity is a
   preference, not a guarantee.
 
+### Client certificate validation
+
+`spec.tls.frontend` of a Gateway (`default`, or the `perPort` entry of a listener's port) applies
+to its HTTPS listeners and those of its ListenerSets. The `ca.crt` of each referenced ConfigMap
+(another namespace needs a ReferenceGrant to the Gateway; several references are joined into one
+bundle) becomes the `tls_client_ca` of the Pingap servers the listener is on. `AllowValidOnly`
+writes `tls_client_auth = "require"`: a client without a valid certificate fails the TLS
+handshake.
+
+- Pingap applies these settings when it starts: until then the listener is `Programmed=False`
+  with reason `Pending`. Restart the Pingap pods. Turning validation off also needs a restart.
+- The setting is per Pingap server. All HTTPS listeners on one server must ask for the same
+  validation, or none. The oldest Gateway wins; an HTTPS listener that asks for something else
+  gets `Accepted=False` with reason `ClientCertificateValidationConflict`. Give a Gateway with
+  its own validation a [server group](#server-groups). A server whose `tls_client_ca` was set by
+  hand is never changed: a listener that asks for validation on it is not accepted.
+- The controller marks the CA it writes with a first line `# pingap-k8s client CA, written
+  <time>`; it removes only a CA with that mark.
+- `AllowInsecureFallback` writes `tls_client_auth = "optional"` and sets the Gateway condition
+  `InsecureFrontendValidationMode`. A client without a certificate gets in, but Pingap still
+  refuses a certificate that does not verify, so `GatewayFrontendClientCertificateValidationInsecureFallback`
+  is not claimed.
+- Not supported: ClusterTrustBundle references, and validation on TLS listeners (TLSRoute).
+
 ### ListenerSet
 
 Gateways accept ListenerSets through `allowedListeners` (none by default). Their listeners join
@@ -836,12 +868,14 @@ ignored.
 `status.supportedFeatures` of the GatewayClass:
 
 `BackendTLSPolicy`, `GRPCRoute`, `GRPCRouteNamedRouteRule`, `GRPCRouteRequestHeaderModifier`,
-`Gateway`, `GatewayBackendClientCertificate`, `GatewayHTTPListenerIsolation`,
+`Gateway`, `GatewayBackendClientCertificate`, `GatewayFrontendClientCertificateValidation`,
+`GatewayHTTPListenerIsolation`,
 `GatewayHTTPSListenerDetectMisdirectedRequests`, `GatewayPort8080`,
 `GatewayStaticAddresses`, `HTTPRoute`,
 `HTTPRoute303RedirectStatusCode`, `HTTPRoute307RedirectStatusCode`,
 `HTTPRoute308RedirectStatusCode`, `HTTPRouteBackendProtocolH2C`, `HTTPRouteBackendURLRewrite`,
-`HTTPRouteBackendProtocolWebSocket`, `HTTPRouteBackendTimeout`, `HTTPRouteHostRewrite`,
+`HTTPRouteBackendProtocolWebSocket`, `HTTPRouteBackendTimeout`, `HTTPRouteCORS`,
+`HTTPRouteHostRewrite`,
 `HTTPRouteNamedRouteRule`, `HTTPRouteParentRefPort`, `HTTPRoutePathRedirect`,
 `HTTPRoutePathRewrite`, `HTTPRoutePortRedirect`, `HTTPRouteQueryParamMatching`,
 `HTTPRouteRequestMirror`, `HTTPRouteRequestMultipleMirrors`,

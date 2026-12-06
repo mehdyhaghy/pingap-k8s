@@ -118,6 +118,33 @@ pub struct ServerInfo {
     /// live once every Ready Pingap pod started after it was written (Pingap binds
     /// new servers only when it starts).
     pub live: bool,
+    /// Its `tls_client_ca` and `tls_client_auth`.
+    pub client_auth: StoredClientAuth,
+}
+
+/// Client certificate validation of a Pingap server: `tls_client_ca` (the PEM bundle)
+/// and `tls_client_auth` (`optional` or `require`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientAuth {
+    /// One or more PEM `CERTIFICATE` blocks.
+    pub ca: String,
+    /// `tls_client_auth = "optional"`: a client without a certificate is let in (one
+    /// that does not verify is still refused).
+    pub optional: bool,
+}
+
+/// The client certificate validation stored in a Pingap server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StoredClientAuth {
+    /// No `tls_client_ca`.
+    #[default]
+    None,
+    /// A `tls_client_ca` set by hand: never changed or removed.
+    ByHand,
+    /// Written by the provider (its `tls_client_ca` starts with the provider's mark).
+    /// `live`: Pingap applies it (it reads a server's TLS settings when it starts), as
+    /// [`ServerInfo::live`].
+    Owned { auth: ClientAuth, live: bool },
 }
 
 /// A Pingap stream (`[streams.<name>]`, a layer 4 listener) TLS and TCP listeners can
@@ -181,6 +208,8 @@ pub struct GeneratedServer {
     pub tls: bool,
     /// Host part of the `addr`.
     pub listen: String,
+    /// `tls_client_ca` and `tls_client_auth` (TLS only).
+    pub client_auth: Option<ClientAuth>,
 }
 
 #[derive(Clone, Debug)]
@@ -239,8 +268,9 @@ pub struct TranslateInput<'a> {
     pub secrets: &'a BTreeMap<SecretKey, Arc<Secret>>,
     /// Every BackendTLSPolicy.
     pub policies: &'a [Arc<BackendTlsPolicy>],
-    /// CA certificate ConfigMaps of the BackendTLSPolicies of backend Services; absent
-    /// means missing or not listed yet.
+    /// CA certificate ConfigMaps of the BackendTLSPolicies of backend Services and of
+    /// the frontend client certificate validation of Gateways; absent means missing or
+    /// not listed yet.
     pub config_maps: &'a BTreeMap<ConfigMapKey, Arc<ConfigMap>>,
     /// The Pingap servers stored in etcd.
     pub servers: &'a [ServerInfo],
@@ -396,6 +426,10 @@ pub struct Desired {
     /// Pingap servers the provider generates, stored or to be written; every other
     /// stored `k8s-` server is deleted.
     pub servers: BTreeMap<String, GeneratedServer>,
+    /// Server name -> the client certificate validation the HTTPS listeners on it ask
+    /// for. Every other server loses the provider's (a `tls_client_ca` set by hand is
+    /// kept).
+    pub server_client_auth: BTreeMap<String, ClientAuth>,
     /// Stream name -> what the provider wants in it, for every stream a TLS or TCP
     /// listener is programmed on. Every other stored stream loses the provider's
     /// entries.
@@ -520,7 +554,8 @@ pub trait GatewaySource: Send + Sync + 'static {
 }
 
 /// The Secrets named by listener `certificateRefs` and Gateway backend client
-/// certificates, and the ConfigMaps named by BackendTLSPolicy `caCertificateRefs`,
+/// certificates, and the ConfigMaps named by BackendTLSPolicy and Gateway frontend
+/// `caCertificateRefs`,
 /// watched one by one.
 pub trait SecretSource: Send + Sync + 'static {
     fn set_secrets(&self, keys: BTreeSet<SecretKey>);

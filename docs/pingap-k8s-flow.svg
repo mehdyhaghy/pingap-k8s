@@ -68,7 +68,7 @@
   <rect class="row" x="36" y="152" width="172" height="26" rx="7"/>
   <text class="mono" x="48" y="169">Gateway · ListenerSet</text>
   <rect class="row" x="36" y="184" width="172" height="26" rx="7"/>
-  <text class="mono" x="48" y="201">HTTPRoute · GRPCRoute</text>
+  <text class="mono" x="48" y="201">xRoutes · ConfigMap</text>
 
   <!-- watch wires: k8s -> controller -->
   <path id="w1" class="wire" d="M220,101 C250,101 250,102 280,102"/>
@@ -84,7 +84,7 @@
   <circle class="ok" cx="504" cy="67" r="4"/>
   <text class="m" x="514" y="71.5">leader</text>
   <rect class="row scan-k" style="animation-delay:.9s" x="296" y="86" width="268" height="32" rx="8"/>
-  <text x="310" y="107"><tspan class="b">Watch</tspan><tspan class="m"> · Services, slices, routes</tspan></text>
+  <text x="310" y="107"><tspan class="b">Watch</tspan><tspan class="m"> · Services, slices, routes, CAs</tspan></text>
   <rect class="row scan-k" style="animation-delay:1.3s" x="296" y="122" width="268" height="32" rx="8"/>
   <text x="310" y="143"><tspan class="b">Resolve</tspan><tspan class="m"> · ready pod IPs, weights</tspan></text>
   <rect class="row scan-k" style="animation-delay:1.7s" x="296" y="158" width="268" height="32" rx="8"/>
@@ -150,9 +150,9 @@
   <text class="big" x="366" y="328">Pingap</text>
   <text class="m" x="574" y="327" text-anchor="end">stock image</text>
   <rect class="row" x="346" y="340" width="228" height="30" rx="8"/>
-  <text x="360" y="360"><tspan class="b">Routes</tspan><tspan class="m"> · host · path · headers</tspan></text>
+  <text x="360" y="360"><tspan class="b">Routes</tspan><tspan class="m"> · host · path · mTLS</tspan></text>
   <rect class="row" x="346" y="376" width="228" height="30" rx="8"/>
-  <text x="360" y="396"><tspan class="b">Plugins</tspan><tspan class="m"> · headers · redirect</tspan></text>
+  <text x="360" y="396"><tspan class="b">Plugins</tspan><tspan class="m"> · CORS · headers</tspan></text>
   <rect class="row scan-p" style="animation-delay:4.5s" x="346" y="412" width="228" height="30" rx="8"/>
   <text x="360" y="432"><tspan class="b">Upstreams</tspan><tspan class="m"> · health checks</tspan></text>
 
