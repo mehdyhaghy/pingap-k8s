@@ -4316,6 +4316,17 @@ async fn e2e_43_cors() {
             show(&parent["conditions"])
         );
         let front = Front::new(&env).await.unwrap();
+        // A new upstream answers 503 until its first health check: wait for the backend.
+        front
+            .wait(
+                "route t43 served",
+                HTTP_PORT,
+                host,
+                "/anything/c1",
+                &["Origin: https://www.foo.com"],
+                |r| r.status == 200,
+            )
+            .await;
         let options = |path: &'static str, headers: &'static [&'static str]| {
             let front = &front;
             async move {
