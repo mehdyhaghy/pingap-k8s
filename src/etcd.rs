@@ -34,6 +34,7 @@ use tokio::sync::{RwLock, mpsc};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 use tracing::{debug, info, warn};
 
+use crate::history::History;
 use crate::leader::{FenceKey, LeaderFence, NotLeader};
 use crate::metrics::EtcdHealth;
 use crate::types::{AddrsWriter, ForeignWrite, NewUpstream, WriteOutcome};
@@ -151,8 +152,9 @@ pub struct EtcdTarget {
     pub server_name: Option<String>,
     pub timeout: Duration,
     pub connect_timeout: Duration,
-    /// Pingap's own history switch. Parsed for completeness; controller writes never
-    /// record history.
+    /// Pingap's own history switch (`enable_history=true`). The controller records
+    /// history when `[etcd] record_history` is on, whatever this says; without it Pingap's
+    /// admin does not show the history.
     pub enable_history: bool,
 }
 
@@ -754,6 +756,8 @@ pub struct EtcdWriter {
     health: Option<EtcdHealth>,
     /// Every write is fenced with the election key (see `leader`); none in tests.
     fence: Option<LeaderFence>,
+    /// Where replaced values are recorded (`[etcd] record_history`); `None` when off.
+    history: Option<History>,
 }
 
 impl fmt::Debug for EtcdWriter {
@@ -778,6 +782,7 @@ impl EtcdWriter {
             pre_commit_hook: None,
             health: None,
             fence: None,
+            history: None,
         })
     }
 
@@ -813,6 +818,17 @@ impl EtcdWriter {
 
     pub(crate) fn fence(&self) -> Option<&LeaderFence> {
         self.fence.as_ref()
+    }
+
+    /// Records Pingap's config history for every write that replaces a stored value,
+    /// as Pingap's admin does (see [`crate::history`]). Off by default.
+    pub fn with_history(mut self, record: bool) -> Self {
+        self.history = record.then(|| History::new(&self.prefix));
+        self
+    }
+
+    pub(crate) fn history(&self) -> Option<&History> {
+        self.history.as_ref()
     }
 
     /// `"/" + <url path>` as Pingap keeps it.
@@ -876,21 +892,29 @@ impl EtcdWriter {
                         CompareOp::Equal,
                         current.mod_revision(),
                     );
-                    (compare, TxnOp::put(key.as_str(), updated, None), false)
+                    let mut writes = vec![TxnOp::put(key.as_str(), updated, None)];
+                    if let Some(history) = &self.history {
+                        writes.extend(history.record(
+                            &key,
+                            current.mod_revision(),
+                            current.value(),
+                        ));
+                    }
+                    (compare, writes, false)
                 }
                 None => (
                     Compare::create_revision(key.as_str(), CompareOp::Equal, 0),
-                    TxnOp::put(
+                    vec![TxnOp::put(
                         key.as_str(),
                         minimal_upstream(upstream, addrs, new, alpn),
                         None,
-                    ),
+                    )],
                     true,
                 ),
             };
-            let (compare, put, created) = txn;
+            let (compare, writes, created) = txn;
             let fence = fence_key(self.fence.as_ref())?;
-            let txn = fenced_txn(vec![compare], vec![put], fence.as_ref());
+            let txn = fenced_txn(vec![compare], writes, fence.as_ref());
             if let Some(hook) = &self.pre_commit_hook {
                 hook(attempt).await;
             }
@@ -913,6 +937,9 @@ impl EtcdWriter {
                         key, revision, "created missing upstream with addrs only"
                     );
                     return Ok(WriteOutcome::Created { revision });
+                }
+                if let Some(history) = &self.history {
+                    history.trim(&self.client, &key, fence.as_ref()).await;
                 }
                 return Ok(WriteOutcome::Updated { revision });
             }

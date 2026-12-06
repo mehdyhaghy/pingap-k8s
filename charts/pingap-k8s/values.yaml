@@ -168,6 +168,13 @@ etcd:
   # Do not put passwords in it: it is stored in the ConfigMap. Use client
   # certificates (etcd.tlsSecret) instead.
   url: ""
+  # Record Pingap's config history for controller writes ([etcd] record_history),
+  # the way Pingap's admin saves do, so they show in the admin's history view.
+  # Pingap shows it only with enable_history=true in its etcd URL. Every pod
+  # change of an owned upstream adds a version, and Pingap keeps 100 per entry,
+  # so on busy upstreams controller versions push admin edits out of view.
+  # Restarts the controller pods.
+  recordHistory: false
   # Name of an existing Secret with the controller's etcd client TLS files.
   # It is mounted read-only at /etc/pingap-k8s/etcd, so the URL can reference
   # e.g. ca=/etc/pingap-k8s/etcd/ca.crt&cert=/etc/pingap-k8s/etcd/tls.crt&key=/etc/pingap-k8s/etcd/tls.key

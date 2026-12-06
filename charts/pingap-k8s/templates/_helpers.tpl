@@ -330,6 +330,9 @@ its config is reloaded live), put on the pod template so a change restarts the p
 */}}
 {{- define "pingap-k8s.restartChecksum" -}}
 {{- $restart := dict "events" (.Values.events.enabled | default false) "server" (.Values.config.server | default dict) -}}
+{{- if .Values.etcd.recordHistory -}}
+{{- $_ := set $restart "recordHistory" true -}}
+{{- end -}}
 {{- if .Values.gateway.enabled -}}
 {{- $_ := set $restart "gateway" (dict "controllerName" .Values.gateway.controllerName "maxTxnOps" (.Values.gateway.maxTxnOps | default 64 | int) "generateServers" (include "pingap-k8s.generateServers" . | fromJson) "l4Routes" (.Values.gateway.l4Routes | default false)) -}}
 {{- end -}}
@@ -462,6 +465,7 @@ services = {{ include "pingap-k8s.tomlValue" .services }}
 # Rendered by the pingap-k8s Helm chart.
 [etcd]
 url = {{ include "pingap-k8s.tomlString" (include "pingap-k8s.etcd.url" .) }}
+record_history = {{ ternary "true" "false" (.Values.etcd.recordHistory | default false) }}
 
 [kubernetes]
 kubeconfig = {{ .Values.config.kubernetes.kubeconfig | default "" | include "pingap-k8s.tomlString" }}

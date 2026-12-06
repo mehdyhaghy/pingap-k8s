@@ -8,6 +8,7 @@
 //! is written and [`apply`](PingapStore::apply) returns [`StoreConflict`], so the caller
 //! reads again and plans again.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ use crate::etcd::{
 };
 use crate::gateway::model::{ApplyOutcome, Expect, Op, PingapStore, Plan, Stored, StoredEntry};
 use crate::gateway::render::upstream_without_addrs;
+use crate::history::History;
 use crate::leader::{FenceKey, LeaderFence, NotLeader};
 
 /// The categories of Pingap entries, as in their keys.
@@ -45,7 +47,8 @@ const WATCH_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// `--max-request-bytes` (default 1.5 MiB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TxnLimits {
-    /// Ops per Txn; each [`Op`] adds at most one compare and one write.
+    /// Ops per Txn; each [`Op`] adds at most one compare and one write, and one more
+    /// write when it records history (counted as two ops then).
     pub max_ops: usize,
     /// Sum of key and value bytes per Txn. A single larger op still goes alone.
     pub max_bytes: usize,
@@ -76,17 +79,29 @@ fn op_bytes(op: &Op) -> usize {
 
 /// Splits the ops of a step into Txns within `limits`, keeping their order.
 pub fn chunk_ops<'a>(ops: &'a [Op], limits: &TxnLimits) -> Vec<&'a [Op]> {
+    chunk_ops_by(ops, limits, |op| (1, op_bytes(op)))
+}
+
+/// [`chunk_ops`] with the size of each op given as `(ops, bytes)`.
+fn chunk_ops_by<'a>(
+    ops: &'a [Op],
+    limits: &TxnLimits,
+    size_of: impl Fn(&Op) -> (usize, usize),
+) -> Vec<&'a [Op]> {
     let max_ops = limits.max_ops.max(1);
     let mut chunks = Vec::new();
     let mut start = 0;
+    let mut count = 0;
     let mut bytes = 0;
     for (i, op) in ops.iter().enumerate() {
-        let size = op_bytes(op);
-        if i > start && (i - start >= max_ops || bytes + size > limits.max_bytes) {
+        let (weight, size) = size_of(op);
+        if i > start && (count + weight > max_ops || bytes + size > limits.max_bytes) {
             chunks.push(&ops[start..i]);
             start = i;
+            count = 0;
             bytes = 0;
         }
+        count += weight;
         bytes += size;
     }
     if start < ops.len() {
@@ -95,13 +110,26 @@ pub fn chunk_ops<'a>(ops: &'a [Op], limits: &TxnLimits) -> Vec<&'a [Op]> {
     chunks
 }
 
-fn txn_for(ops: &[Op], fence: Option<&FenceKey>) -> Txn {
+/// The stored values that the puts of a step replace, by key: `(mod_revision, value)`,
+/// read only for history. Only values at the revision the op compares are kept, so the
+/// one recorded is the one the Txn replaces (or the Txn fails).
+type Previous = HashMap<String, (i64, Vec<u8>)>;
+
+/// Where history goes and what is recorded, for [`txn_for`].
+type Recording<'a> = (&'a History, &'a Previous);
+
+fn txn_for(ops: &[Op], fence: Option<&FenceKey>, history: Option<Recording<'_>>) -> Txn {
     let mut compares = Vec::new();
     let mut writes = Vec::new();
     for op in ops {
         let (key, expect) = match op {
             Op::Put { key, value, expect } => {
                 writes.push(TxnOp::put(key.as_str(), value.as_str(), None));
+                if let Some((history, previous)) = history
+                    && let Some((revision, value)) = previous.get(key)
+                {
+                    writes.extend(history.record(key, *revision, value.as_slice()));
+                }
                 (key, Some(expect))
             }
             Op::Delete { key, expect } => {
@@ -140,6 +168,8 @@ pub struct GatewayWriter {
     limits: TxnLimits,
     /// Every Txn is fenced with the election key (see `leader`); none in tests.
     fence: Option<LeaderFence>,
+    /// Where replaced values are recorded (`[etcd] record_history`); `None` when off.
+    history: Option<History>,
 }
 
 impl std::fmt::Debug for GatewayWriter {
@@ -156,6 +186,7 @@ impl GatewayWriter {
     pub fn new(writer: &EtcdWriter, limits: TxnLimits) -> Self {
         let mut gateway = Self::with_client(writer.client(), writer.prefix(), limits);
         gateway.fence = writer.fence().cloned();
+        gateway.history = writer.history().cloned();
         gateway
     }
 
@@ -165,6 +196,7 @@ impl GatewayWriter {
             prefix: prefix.to_string(),
             limits,
             fence: None,
+            history: None,
         }
     }
 
@@ -174,8 +206,54 @@ impl GatewayWriter {
         self
     }
 
+    /// See [`EtcdWriter::with_history`].
+    pub fn with_history(mut self, record: bool) -> Self {
+        self.history = record.then(|| History::new(&self.prefix));
+        self
+    }
+
     pub fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    /// The stored values the puts of `ops` replace, for history: read in Txns of at
+    /// most `max_ops` gets. A value whose revision is not the one the put compares is
+    /// left out: that put's Txn fails anyway.
+    async fn read_previous(&self, ops: &[Op]) -> anyhow::Result<Previous> {
+        let keys: Vec<(&str, i64)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Put {
+                    key,
+                    expect: Expect::ModRevision(revision),
+                    ..
+                } => Some((key.as_str(), *revision)),
+                _ => None,
+            })
+            .collect();
+        let mut previous = Previous::new();
+        let mut kv = self.client.kv_client();
+        for chunk in keys.chunks(self.limits.max_ops.max(1)) {
+            let gets = chunk.iter().map(|(key, _)| TxnOp::get(*key, None));
+            let resp = kv
+                .txn(Txn::new().and_then(gets.collect::<Vec<_>>()))
+                .await
+                .context("etcd read of the entries to record in the history")?;
+            for (op, (key, revision)) in resp.op_responses().iter().zip(chunk) {
+                let TxnOpResponse::Get(get) = op else {
+                    continue;
+                };
+                if let Some(current) = get.kvs().first()
+                    && current.mod_revision() == *revision
+                {
+                    previous.insert(
+                        key.to_string(),
+                        (current.mod_revision(), current.value().to_vec()),
+                    );
+                }
+            }
+        }
+        Ok(previous)
     }
 
     /// Every entry of every category, read in one Txn (one revision). Keys that are not
@@ -244,10 +322,23 @@ impl GatewayWriter {
         let mut kv = self.client.kv_client();
         let (mut revision, mut puts, mut deletes) = (0, 0, 0);
         for step in &plan.steps {
-            for chunk in chunk_ops(&step.ops, &self.limits) {
+            let previous = match &self.history {
+                Some(_) => self.read_previous(&step.ops).await?,
+                None => Previous::new(),
+            };
+            let recording = self.history.as_ref().map(|h| (h, &previous));
+            let size_of = |op: &Op| match op {
+                Op::Put { key, .. } if previous.contains_key(key) => {
+                    // The version's key: the entry's, `-history` and `/<revision>-<seconds>`.
+                    let recorded = previous[key].1.len() + key.len() + 40;
+                    (2, op_bytes(op) + recorded)
+                }
+                _ => (1, op_bytes(op)),
+            };
+            for chunk in chunk_ops_by(&step.ops, &self.limits, size_of) {
                 let fence = fence_key(self.fence.as_ref())?;
                 let resp = kv
-                    .txn(txn_for(chunk, fence.as_ref()))
+                    .txn(txn_for(chunk, fence.as_ref(), recording))
                     .await
                     .with_context(|| format!("etcd txn ({})", step.what))?;
                 if !resp.succeeded() {
@@ -265,6 +356,15 @@ impl GatewayWriter {
                         Op::Put { .. } => puts += 1,
                         Op::Delete { .. } => deletes += 1,
                         Op::RequireExists { .. } => {}
+                    }
+                }
+                if let Some(history) = &self.history {
+                    for op in chunk {
+                        if let Op::Put { key, .. } = op
+                            && previous.contains_key(key)
+                        {
+                            history.trim(&self.client, key, fence.as_ref()).await;
+                        }
                     }
                 }
                 debug!(step = step.what, ops = chunk.len(), revision, "applied");
@@ -544,6 +644,60 @@ mod tests {
             },
         ];
         assert_eq!(chunk_ops(&ops, &limits).len(), 1);
+    }
+
+    #[test]
+    fn chunks_count_recorded_history() {
+        // A put that records history is two writes and carries the old value too.
+        let ops: Vec<Op> = (0..6).map(|i| put(&format!("k{i}"), 10)).collect();
+        let limits = TxnLimits {
+            max_ops: 4,
+            max_bytes: 1 << 20,
+        };
+        let recorded = |op: &Op| match op {
+            Op::Put { key, .. } if key != "k5" => (2, op_bytes(op) * 2),
+            _ => (1, op_bytes(op)),
+        };
+        let sizes: Vec<usize> = chunk_ops_by(&ops, &limits, recorded)
+            .iter()
+            .map(|c| c.len())
+            .collect();
+        assert_eq!(sizes, vec![2, 2, 2]);
+        let limits = TxnLimits {
+            max_ops: 64,
+            max_bytes: 40,
+        };
+        let sizes: Vec<usize> = chunk_ops_by(&ops, &limits, recorded)
+            .iter()
+            .map(|c| c.len())
+            .collect();
+        assert_eq!(sizes, vec![1, 1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn txn_records_history_only_for_replaced_values() {
+        let history = History::new("/p");
+        let mut previous = Previous::new();
+        previous.insert("/p/locations/a.toml".into(), (5, b"old".to_vec()));
+        let ops = vec![
+            Op::Put {
+                key: "/p/locations/a.toml".into(),
+                value: "new".into(),
+                expect: Expect::ModRevision(5),
+            },
+            put("/p/locations/b.toml", 1),
+        ];
+        // Keys show as byte lists in the Txn's Debug output.
+        let bytes = |text: &str| {
+            let list = format!("{:?}", text.as_bytes());
+            list.trim_end_matches(']').to_string()
+        };
+        let with = format!("{:?}", txn_for(&ops, None, Some((&history, &previous))));
+        assert!(with.contains(&bytes("/p-history/locations/a.toml/5-")));
+        assert!(!with.contains(&bytes("/p-history/locations/b.toml")));
+        assert!(with.contains(&format!("value: {:?}", b"old")));
+        let without = format!("{:?}", txn_for(&ops, None, None));
+        assert!(!without.contains(&bytes("/p-history")));
     }
 
     #[test]

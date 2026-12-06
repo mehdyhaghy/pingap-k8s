@@ -5,6 +5,7 @@ pub mod etcd_members;
 pub mod events;
 pub mod gateway;
 pub mod health_check;
+pub mod history;
 pub mod leader;
 pub mod metrics;
 pub mod reconcile;

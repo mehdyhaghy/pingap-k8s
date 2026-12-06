@@ -169,6 +169,7 @@
       "additionalProperties": false,
       "properties": {
         "url": { "type": "string" },
+        "recordHistory": { "type": "boolean" },
         "tlsSecret": { "type": "string" },
         "tlsKeys": {
           "type": "object",

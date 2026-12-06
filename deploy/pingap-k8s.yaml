@@ -90,6 +90,7 @@ data:
     # Rendered by the pingap-k8s Helm chart.
     [etcd]
     url = "etcd://etcd:2379/pingap"
+    record_history = false
     
     [kubernetes]
     kubeconfig = ""

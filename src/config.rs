@@ -100,6 +100,10 @@ pub struct Config {
 pub struct EtcdSection {
     /// Pingap's etcd URL format; parsed by `etcd::parse_etcd_url`.
     pub url: String,
+    /// Record Pingap's config history for every controller write that replaces a stored
+    /// entry, as Pingap's admin does (`<prefix>-history/<key>/<revision>-<seconds>`).
+    #[serde(default)]
+    pub record_history: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -1649,6 +1653,16 @@ target = "service"
             .unwrap_err()
             .to_string();
         assert!(m.contains("etcd.url"), "{m}");
+    }
+
+    #[test]
+    fn record_history_is_off_by_default() {
+        assert!(!cfg("").unwrap().etcd.record_history);
+        let on = Config::from_toml_str("[etcd]\nurl = \"x\"\nrecord_history = true\n", "ns");
+        assert!(on.unwrap().etcd.record_history);
+        assert!(
+            Config::from_toml_str("[etcd]\nurl = \"x\"\nrecord_history = \"yes\"\n", "ns").is_err()
+        );
     }
 
     #[test]

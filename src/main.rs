@@ -479,7 +479,19 @@ async fn run(
     else {
         return finish(server_task, None, None, None).await;
     };
-    let writer = writer.with_etcd_health(etcd_health.clone());
+    let writer = writer
+        .with_etcd_health(etcd_health.clone())
+        .with_history(config.etcd.record_history);
+    if config.etcd.record_history {
+        if target.enable_history {
+            info!("recording Pingap's config history for controller writes");
+        } else {
+            warn!(
+                "etcd.record_history is on but the etcd URL lacks enable_history=true: \
+                 the history is recorded, but Pingap's admin does not show it"
+            );
+        }
+    }
     etcd_health.report(true);
     info!(endpoints = ?target.endpoints, prefix = writer.prefix(), "connected to etcd");
 

@@ -137,7 +137,7 @@ Services that were added or removed. An invalid new config is rejected and the r
 A few settings are read only at startup: `[etcd]`, `[server]`, `[kubernetes]` `kubeconfig`,
 `context` and `events`, `defaults.resync`, `[gateway]` `enabled`, `controller_name` and
 `max_txn_ops`, and `[gateway.generate_servers]`. A change to them logs "restart required" and keeps the running value. The chart
-annotates the pod template with a checksum of the matching values (`events.enabled`,
+annotates the pod template with a checksum of the matching values (`events.enabled`, `etcd.recordHistory`,
 `config.server`, `gateway.enabled`, `gateway.controllerName`, `gateway.maxTxnOps`,
 `gateway.generateServers`; `status.*` too), so `helm upgrade` restarts the controller pods for them. Otherwise apply them with
 `kubectl -n <namespace> rollout restart deployment/pingap-k8s`.
@@ -148,6 +148,7 @@ Key chart values (see [`values.yaml`](charts/pingap-k8s/values.yaml) for all of 
 |---|---|---|
 | `etcd.url` | `""` | Pingap's etcd URL. Empty: built for the bundled etcd when `etcd.deploy`, else `etcd://etcd:2379/pingap` |
 | `etcd.tlsSecret` | `""` | Secret with the controller's etcd client certificate, mounted at `/etc/pingap-k8s/etcd` |
+| `etcd.recordHistory` | `false` | record Pingap's config history for controller writes ([Pingap side](#pingap-side)) |
 | `config.defaults`, `config.upstreams` | | rendered into the [config file](#configuration-reference) |
 | `rbac.namespaces` / `rbac.fromConfig` | `[]` / `true` | namespaces to grant read access in, plus those in `config.upstreams` |
 | `events.enabled` | `false` | post Kubernetes Events ([Observability](#observability)); the controller's only namespaced write permission |
@@ -320,6 +321,7 @@ drain_terminating = true # every [defaults] key but resync can be set per upstre
 | Key | Default | Meaning |
 |---|---|---|
 | `etcd.url` | (required) | Pingap's etcd URL. The path is the key prefix, the same one Pingap uses. TLS parameters: `ca`, `cert`, `key`, `server_name`, `tls=true`. Prefer client certificates over `user`/`password`, which would sit in the ConfigMap. With several `host:port` members, the controller probes each one every 2 s and sends requests only to those that answer. Pingap's own etcd client does not, so give Pingap a single Service address. |
+| `etcd.record_history` | `false` | record Pingap's config history for every controller write that replaces a stored entry, the way Pingap's admin saves do ([Pingap side](#pingap-side)). Pingap's admin shows it only when its URL has `enable_history=true`; the controller warns at startup when its own URL lacks it. |
 | `kubernetes.kubeconfig` / `context` | `""` | kubeconfig path (empty: in-cluster, then `$KUBECONFIG`, then `~/.kube/config`) and context |
 | `kubernetes.default_namespace` | `""` | namespace for `services` entries without one; empty: the controller pod's namespace (`POD_NAMESPACE`) |
 | `kubernetes.cluster_domain` | `cluster.local` | DNS domain of the `target = "service"` address of a headless Service |
@@ -393,8 +395,16 @@ docker run --rm -v "$PWD/config.toml:/config.toml:ro" ghcr.io/mehdyhaghy/pingap-
   minimal one.
 - `addrs` of an owned upstream belongs to the controller: a manual edit is overwritten on the next
   reconcile. Every other field is yours, and an admin save of other fields is never lost.
-- Controller writes go straight to etcd, so they do not appear in Pingap's config history. The
-  controller's logs and metrics are the audit trail for `addrs`.
+- Controller writes go straight to etcd and, by default, do not appear in Pingap's config history.
+  The controller's logs and metrics are the audit trail for `addrs`. With `[etcd]
+  record_history = true` (chart: `etcd.recordHistory`), every controller write that replaces a
+  stored entry first records the old value, exactly as a Pingap admin save does: at
+  `<prefix>-history/<key>/<revision>-<seconds>`, in the same transaction as the write, trimmed to
+  the newest 100 versions. A created entry has no old value and a deleted one records nothing, as
+  in Pingap. Pingap's admin shows the history when its etcd URL has `enable_history=true`. The
+  trade-off: the controller writes an upstream on every pod change, and Pingap keeps 100 versions
+  per entry and shows the newest 20, so on busy upstreams controller versions push admin edits out
+  of view. Turn it on for an audit trail when owned entries change rarely.
 - Pingap rewrites the whole entry on an admin save, so TOML comments in an owned upstream are lost
   on the next admin save.
 
