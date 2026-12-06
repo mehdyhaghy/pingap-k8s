@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Gateway API: client certificate validation (`spec.tls.frontend`,
+  `GatewayFrontendClientCertificateValidation`): the CA bundle of the ConfigMaps becomes the
+  `tls_client_ca` of the listener's Pingap servers, applied when Pingap restarts. HTTPS
+  listeners that share a server must ask for the same validation (README, "Client certificate
+  validation").
 - Gateway API: a server group takes `server_ports` like the shared servers, so a group can
   serve TLS Passthrough and HTTPS listeners on one port; in the chart, a group port with
   `streamPort` seeds the stream, its fallback upstream and the HTTPS server behind it

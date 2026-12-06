@@ -4233,6 +4233,220 @@ async fn e2e_42_tls_and_tcp_routes() {
     .await;
 }
 
+// ---------------------------------------------------------------------------------------
+// 44: client certificate validation (spec.tls.frontend)
+// ---------------------------------------------------------------------------------------
+
+/// A test CA (rcgen) and a client certificate it signed: `(ca, cert, key)` PEM.
+fn client_certs(name: &str) -> (String, String, String) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
+        IsCa, KeyPair, KeyUsagePurpose,
+    };
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.distinguished_name
+        .push(DnType::CommonName, "pingap-k8s e2e client CA");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
+    let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf.distinguished_name.push(DnType::CommonName, name);
+    leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let key = KeyPair::generate().unwrap();
+    let cert = leaf.signed_by(&key, &ca).unwrap();
+    (ca.pem(), cert.pem(), key.serialize_pem())
+}
+
+/// The HTTP status of a GET of `https://<host>:<port>/hostname` from the client pod,
+/// with the client certificate in `/tmp/e2e-t44.crt` and `.key` when `with_cert`; 0 when
+/// the TLS handshake fails.
+async fn mtls_status(front: &Front, port: u16, host: &str, with_cert: bool) -> anyhow::Result<u16> {
+    let mut cmd: Vec<String> = [
+        "curl",
+        "-s",
+        "-k",
+        "-m",
+        "5",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if with_cert {
+        cmd.extend(["--cert", "/tmp/e2e-t44.crt", "--key", "/tmp/e2e-t44.key"].map(String::from));
+    }
+    cmd.push("--resolve".into());
+    cmd.push(front.resolve(host, port));
+    cmd.push(format!("https://{host}:{port}/hostname"));
+    let out = front
+        .kubectl
+        .exec(&front.namespace, &front.pod, None, &cmd)
+        .await?;
+    Ok(out.stdout.trim().parse().unwrap_or(0))
+}
+
+/// Gateway `t44` has an HTTPS listener on [`GENERATED_PORT`] (a generated server) and
+/// `spec.tls.frontend.default.validation` with the test CA in ConfigMap `t44-ca`. The
+/// controller writes the CA into the server's `tls_client_ca`; once Pingap restarted, a
+/// client without a certificate is refused in the TLS handshake and one with a
+/// certificate of the CA gets 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_44_frontend_client_certificate_validation() {
+    const T: &str = "e2e_44";
+    let Some(env) = Env::setup("e2e_44_frontend_client_certificate_validation").await else {
+        return;
+    };
+    let ns = env.app_namespace.clone();
+    let host = "t44.example.com";
+    let server = format!("k8s-https-{GENERATED_PORT}");
+    let key = format!("{}/servers/{server}.toml", env.etcd.prefix());
+    let objs = [
+        obj("secret", &ns, "t44-tls"),
+        obj("configmap", &ns, "t44-ca"),
+        obj(GATEWAYS, &ns, "t44"),
+        obj(ROUTES, &ns, "t44"),
+    ];
+    ready(&env).await;
+    with_objects(&env, &objs, async {
+        let (ca, cert, client_key) = client_certs("t44-client");
+        apply_tls_secret(&env, &ns, "t44-tls", host).await.unwrap();
+        let mut gw = gateway(
+            &ns,
+            "t44",
+            vec![json!({
+                "name": "mtls", "port": GENERATED_PORT, "protocol": "HTTPS", "hostname": host,
+                "tls": { "mode": "Terminate", "certificateRefs": [{ "name": "t44-tls" }] },
+            })],
+        );
+        gw["spec"]["tls"] = json!({ "frontend": { "default": { "validation": {
+            "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "t44-ca" }],
+        }}}});
+        apply(
+            &env,
+            &list(vec![
+                json!({
+                    "apiVersion": "v1", "kind": "ConfigMap",
+                    "metadata": { "name": "t44-ca", "namespace": ns },
+                    "data": { "ca.crt": ca },
+                }),
+                gw,
+                route(
+                    &ns,
+                    "t44",
+                    json!([{ "name": "t44" }]),
+                    &[host],
+                    json!([{ "backendRefs": [backend("echo", None)] }]),
+                ),
+            ]),
+        )
+        .await
+        .unwrap();
+        let pending = wait_gateway(&env, &ns, "t44", "listener mtls pending", |g| {
+            listener_cond_is(g, "mtls", "Accepted", "True", "Accepted")
+                && listener_cond_is(g, "mtls", "ResolvedRefs", "True", "ResolvedRefs")
+                && listener_cond_is(g, "mtls", "Programmed", "False", "Pending")
+        })
+        .await;
+        println!(
+            "[{T}] pending: {}",
+            show(&listener(&pending, "mtls").unwrap()["conditions"])
+        );
+        let stored = wait_for(
+            "server with the client CA stored",
+            STATUS_WAIT,
+            POLL,
+            || async {
+                match env.etcd.get(&key).await? {
+                    Some(kv)
+                        if kv.value.contains("tls_client_ca") && kv.value.contains("locations") =>
+                    {
+                        Ok(Some(kv.value))
+                    }
+                    other => anyhow::bail!("{key}: {other:?}"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(stored.contains("tls_client_auth = \"require\""), "{stored}");
+
+        // Pingap binds the server, with its TLS settings, when it starts.
+        k8s::rollout_restart(&env.client, &env.namespace, &env.pingap_deployment)
+            .await
+            .unwrap();
+        k8s::wait_deployment_rolled_out(
+            &env.client,
+            &env.namespace,
+            &env.pingap_deployment,
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+        wait_obj_for(
+            &env,
+            "listener mtls programmed",
+            Duration::from_secs(180),
+            GATEWAYS,
+            Some(&ns),
+            "t44",
+            |g| listener_cond_is(g, "mtls", "Programmed", "True", "Programmed"),
+        )
+        .await
+        .unwrap();
+
+        let front = Front::new(&env).await.unwrap();
+        for (file, pem) in [
+            ("/tmp/e2e-t44.crt", &cert),
+            ("/tmp/e2e-t44.key", &client_key),
+        ] {
+            let out = front
+                .kubectl
+                .exec_stdin(
+                    &front.namespace,
+                    &front.pod,
+                    None,
+                    &["sh", "-c", &format!("cat > {file}")],
+                    pem.as_bytes(),
+                )
+                .await
+                .unwrap();
+            assert!(out.success, "{}", out.stderr);
+        }
+        wait_for(
+            "client with a certificate gets 200",
+            TRAFFIC_WAIT,
+            POLL,
+            || async {
+                match mtls_status(&front, GENERATED_PORT, host, true).await? {
+                    200 => Ok(Some(())),
+                    status => anyhow::bail!("status {status}"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let without = mtls_status(&front, GENERATED_PORT, host, false)
+            .await
+            .unwrap();
+        println!("[{T}] without a certificate: {without}");
+        assert_eq!(without, 0, "a client without a certificate must be refused");
+    })
+    .await;
+
+    wait_for("generated server deleted", STATUS_WAIT, POLL, || async {
+        match env.etcd.get(&key).await? {
+            None => Ok(Some(())),
+            Some(kv) => anyhow::bail!("{key} still stored: {}", kv.value),
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
