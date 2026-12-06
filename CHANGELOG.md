@@ -1,17 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.17.1 (2026-12-05)
 
+- README: a new opening that says what problem pingap-k8s solves and lists every route kind.
 - Gateway API: `HTTPRouteCORS` is a supported feature. With `allowCredentials`, a `*` in
   `allowMethods` or `allowHeaders` no longer becomes the full method list or drops the rule:
   the preflight answer echoes the requested method and headers (location variants with a
   `response_headers` plugin). A `*` in `exposeHeaders` with `allowCredentials` sends no
   `Access-Control-Expose-Headers` instead of dropping the rule.
-- Gateway API: client certificate validation (`spec.tls.frontend`,
-  `GatewayFrontendClientCertificateValidation`): the CA bundle of the ConfigMaps becomes the
-  `tls_client_ca` of the listener's Pingap servers, applied when Pingap restarts. HTTPS
-  listeners that share a server must ask for the same validation (README, "Client certificate
-  validation").
+- Gateway API: client certificate validation (`spec.tls.frontend`): the CA bundle of the
+  ConfigMaps becomes the `tls_client_ca` of the listener's Pingap servers, applied when Pingap
+  restarts. Validation is set on a server only when all HTTPS listeners on it ask for the same
+  one; a listener that asks for none always wins, so it never takes a shared server away from
+  other Gateways (README, "Client certificate validation"). The feature is not claimed in
+  `supportedFeatures`: its conformance tests need the setting applied without a restart.
 - Gateway API: a server group takes `server_ports` like the shared servers, so a group can
   serve TLS Passthrough and HTTPS listeners on one port; in the chart, a group port with
   `streamPort` seeds the stream, its fallback upstream and the HTTPS server behind it

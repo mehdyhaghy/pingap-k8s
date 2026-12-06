@@ -195,14 +195,13 @@ pub const REASON_CLIENT_VALIDATION_CONFLICT: &str = "ClientCertificateValidation
 
 /// The features of the Gateway API conformance suite this provider implements, sorted
 /// as `status.supportedFeatures` must be.
-pub const SUPPORTED_FEATURES: [&str; 36] = [
+pub const SUPPORTED_FEATURES: [&str; 35] = [
     "BackendTLSPolicy",
     "GRPCRoute",
     "GRPCRouteNamedRouteRule",
     "GRPCRouteRequestHeaderModifier",
     "Gateway",
     "GatewayBackendClientCertificate",
-    "GatewayFrontendClientCertificateValidation",
     "GatewayHTTPListenerIsolation",
     "GatewayHTTPSListenerDetectMisdirectedRequests",
     "GatewayPort8080",
@@ -653,7 +652,6 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
         .collect();
 
     let mut listeners: Vec<Listener<'_>> = Vec::new();
-    let mut claims = ServerClaims::new();
     let mut gateway_listeners: Vec<Vec<usize>> = Vec::new();
     let mut attached_sets: Vec<usize> = vec![0; gateways.len()];
     let mut set_states: Vec<SetState> = vec![SetState::NotAllowed; sets.len()];
@@ -677,7 +675,6 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
             ));
         }
         mark_conflicts(&mut listeners, &indices);
-        claim_client_auth(input.servers, &mut listeners, &indices, &mut claims);
         let accepted = gateway_accepts(&assigned[gi].placement, &indices, &listeners);
 
         // Its ListenerSets, oldest first, after its own listeners: a listener that is
@@ -716,7 +713,6 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
             // do not conflict the rest of this set too.
             mark_precedence_conflicts(&mut listeners, &earlier, &set_indices);
             mark_conflicts(&mut listeners, &set_indices);
-            claim_client_auth(input.servers, &mut listeners, &set_indices, &mut claims);
             let valid = set_indices
                 .iter()
                 .filter(|&&i| listeners[i].valid())
@@ -735,6 +731,23 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
             };
         }
         gateway_listeners.push(indices);
+    }
+    // Client certificate validation is set per Pingap server, over all listeners at
+    // once: a newer listener that asks for none can take a server from an older one.
+    let claims = claim_client_auth(input.servers, &mut listeners);
+    for (si, state) in set_states.iter_mut().enumerate() {
+        if let SetState::Evaluated { indices, valid } = state {
+            let before = *valid;
+            *valid = indices.iter().filter(|&&i| listeners[i].valid()).count();
+            if *valid == 0 && before > 0 {
+                for &i in indices.iter() {
+                    listeners[i].active = false;
+                }
+                if let Some(&gi) = gateway_index.get(&parent_gateway_key(sets[si])) {
+                    attached_sets[gi] -= 1;
+                }
+            }
+        }
     }
     mark_pending_client_auth(input.servers, &mut listeners, &claims);
     desired.server_client_auth = claims
@@ -2716,69 +2729,105 @@ fn resolve_client_validation(
     });
 }
 
-/// The client certificate validation each Pingap server is set to so far, and the
-/// listener that set it.
+/// The client certificate validation each Pingap server is set to, and the listener
+/// that set it.
 type ServerClaims = BTreeMap<String, (Option<ClientAuth>, String)>;
 
-/// Gives the servers of the accepted HTTPS listeners at `indices` the client
-/// certificate validation they ask for, in order: a listener whose servers already got
-/// another one from an earlier listener, or that asks for validation on a server whose
-/// `tls_client_ca` was set by hand, is not accepted.
-fn claim_client_auth(
-    servers: &[ServerInfo],
-    listeners: &mut [Listener<'_>],
-    indices: &[usize],
-    claims: &mut ServerClaims,
-) {
-    for &i in indices {
-        let l = &listeners[i];
-        if !(l.tls && l.l4.is_none() && l.accepted.is_ok() && l.conflicted.is_none()) {
+/// Whether `l` is an HTTPS listener that takes part in the client certificate claims.
+fn claims_client_auth(l: &Listener<'_>) -> bool {
+    l.active && l.tls && l.l4.is_none() && l.accepted.is_ok() && l.conflicted.is_none()
+}
+
+/// `name of Gateway ns/gw` or `name of a ListenerSet ...` for messages.
+fn listener_label(l: &Listener<'_>) -> String {
+    if l.owner.kind == KIND_GATEWAY {
+        format!("{} of Gateway {}", l.spec.name, l.owner.gateway)
+    } else {
+        format!(
+            "{} of a ListenerSet in namespace {} (Gateway {})",
+            l.spec.name, l.owner.namespace, l.owner.gateway
+        )
+    }
+}
+
+/// Sets the client certificate validation of each Pingap server from the accepted
+/// HTTPS listeners on it, which are in precedence order (oldest Gateway first, its own
+/// listeners before its ListenerSets'):
+///
+/// - a listener that asks for validation on a server whose `tls_client_ca` was set by
+///   hand is not accepted;
+/// - a listener that asks for no validation always wins its servers, so turning
+///   validation on for one Gateway never takes a shared server away from the others;
+/// - otherwise the oldest listener's validation wins.
+///
+/// A listener that does not get what it asks for on one of its servers is not accepted
+/// (`ClientCertificateValidationConflict`): its routes do not attach, so nothing is
+/// served without the validation it asks for. Repeated until no listener drops out, as
+/// one that drops out no longer claims its other servers.
+fn claim_client_auth(servers: &[ServerInfo], listeners: &mut [Listener<'_>]) -> ServerClaims {
+    for l in listeners.iter_mut() {
+        if !claims_client_auth(l) || l.client_auth.is_none() {
             continue;
         }
-        let wanted = &l.client_auth;
-        let mut problem = None;
-        for name in &l.servers {
-            let by_hand = servers
+        let by_hand = l.servers.iter().find(|name| {
+            servers
                 .iter()
-                .any(|s| &s.name == name && s.client_auth == StoredClientAuth::ByHand);
-            if wanted.is_some() && by_hand {
-                problem = Some(format!(
-                    "Pingap server {name} has a tls_client_ca set by hand, which the controller \
-                     does not change; put this Gateway in a server group of its own"
-                ));
-                break;
-            }
-            if let Some((claimed, by)) = claims.get(name)
-                && claimed != wanted
-            {
-                problem = Some(format!(
-                    "Pingap server {name} is shared with listener {by}, which asks for {}; \
-                     client certificate validation is set per Pingap server: put this \
-                     Gateway in a server group of its own",
-                    match claimed {
-                        None => "no client certificate validation",
-                        Some(_) => "another client certificate validation",
-                    }
-                ));
-                break;
+                .any(|s| &s.name == *name && s.client_auth == StoredClientAuth::ByHand)
+        });
+        if let Some(name) = by_hand {
+            l.accepted = Err((
+                REASON_CLIENT_VALIDATION_CONFLICT,
+                format!(
+                    "Pingap server {name} has a tls_client_ca set by hand, which the \
+                     controller does not change; put this Gateway in a server group of its own"
+                ),
+            ));
+        }
+    }
+    loop {
+        let mut claims = ServerClaims::new();
+        // No validation first: it wins every server it is asked for on.
+        for wants_none in [true, false] {
+            for l in listeners.iter() {
+                if !claims_client_auth(l) || l.client_auth.is_none() != wants_none {
+                    continue;
+                }
+                for name in &l.servers {
+                    claims
+                        .entry(name.clone())
+                        .or_insert_with(|| (l.client_auth.clone(), listener_label(l)));
+                }
             }
         }
-        if let Some(problem) = problem {
-            listeners[i].accepted = Err((REASON_CLIENT_VALIDATION_CONFLICT, problem));
-            continue;
+        let mut dropped = false;
+        for l in listeners.iter_mut() {
+            if !claims_client_auth(l) {
+                continue;
+            }
+            let lost = l.servers.iter().find_map(|name| {
+                claims
+                    .get(name)
+                    .filter(|(claimed, _)| *claimed != l.client_auth)
+                    .map(|(claimed, by)| (name, claimed, by))
+            });
+            if let Some((name, claimed, by)) = lost {
+                l.accepted = Err((
+                    REASON_CLIENT_VALIDATION_CONFLICT,
+                    format!(
+                        "Pingap server {name} is shared with listener {by}, which asks for {}; \
+                         client certificate validation is set per Pingap server: put this \
+                         Gateway in a server group of its own",
+                        match claimed {
+                            None => "no client certificate validation",
+                            Some(_) => "another client certificate validation",
+                        }
+                    ),
+                ));
+                dropped = true;
+            }
         }
-        let by = if l.owner.kind == KIND_GATEWAY {
-            format!("{} of Gateway {}", l.spec.name, l.owner.gateway)
-        } else {
-            format!(
-                "{} of a ListenerSet in namespace {} (Gateway {})",
-                l.spec.name, l.owner.namespace, l.owner.gateway
-            )
-        };
-        for name in &l.servers {
-            claims
-                .entry(name.clone())
-                .or_insert_with(|| (wanted.clone(), by.clone()));
+        if !dropped {
+            return claims;
         }
     }
 }
@@ -10974,17 +11023,48 @@ mod tests {
         );
         assert!(d.server_client_auth.is_empty());
 
-        // The older one asks for it: it wins.
+        // The older one asks for it: no validation still wins the shared server, so
+        // turning validation on never takes a server away from the other Gateways.
         let d = w
             .clone_world()
             .gw(mtls_gateway("old", 0, with_ca("ca")))
             .gw(mtls_gateway("young", 1, Value::Null))
             .run();
         assert_eq!(
-            listener_cond(&d, "young", "https", "Accepted"),
+            listener_cond(&d, "old", "https", "Accepted"),
             tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
         );
-        assert_eq!(d.server_client_auth["https"], ca_auth(cert_pem(), false));
+        let message = listener_message(&d, "old", "https", "Accepted");
+        assert!(message.contains("https of Gateway ns/young"), "{message}");
+        assert!(
+            message.contains("no client certificate validation"),
+            "{message}"
+        );
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted"),
+            tf("True", "Accepted")
+        );
+        assert!(d.server_client_auth.is_empty());
+
+        // Two older Gateways ask for it, one newer does not: both lose, the newer one
+        // and its routes keep the server.
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway("old", 0, with_ca("ca")))
+            .gw(mtls_gateway("mid", 1, with_ca("ca")))
+            .gw(mtls_gateway("young", 2, Value::Null))
+            .run();
+        for gw in ["old", "mid"] {
+            assert_eq!(
+                listener_cond(&d, gw, "https", "Accepted"),
+                tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
+            );
+        }
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted"),
+            tf("True", "Accepted")
+        );
+        assert!(d.server_client_auth.is_empty());
 
         // Another CA conflicts too; the same one does not.
         let d = w
@@ -11114,8 +11194,10 @@ mod tests {
     }
 
     #[test]
-    fn frontend_validation_is_a_supported_feature() {
-        assert!(SUPPORTED_FEATURES.contains(&"GatewayFrontendClientCertificateValidation"));
+    fn frontend_validation_is_not_claimed() {
+        // Pingap applies a client CA only when it restarts, and the setting is per
+        // server: the conformance tests of the feature cannot pass on shared servers.
+        assert!(!SUPPORTED_FEATURES.contains(&"GatewayFrontendClientCertificateValidation"));
         assert!(
             !SUPPORTED_FEATURES
                 .contains(&"GatewayFrontendClientCertificateValidationInsecureFallback")

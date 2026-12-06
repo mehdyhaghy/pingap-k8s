@@ -3,14 +3,26 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/mehdyhaghy/pingap-k8s/badge)](https://scorecard.dev/viewer/?uri=github.com/mehdyhaghy/pingap-k8s)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17530/badge)](https://www.bestpractices.dev/projects/17530)
 
-Kubernetes endpoint discovery and [Gateway API](https://gateway-api.sigs.k8s.io/) routing for
-[Pingap](https://github.com/vicanso/pingap).
+**pingap-k8s turns [Pingap](https://github.com/vicanso/pingap) into a Kubernetes gateway.**
 
-`pingap-k8s` is a small Rust controller that runs in your cluster. It watches Services and
-their EndpointSlices and writes the ready pod addresses into the upstreams of Pingap's etcd
-config storage. Pingap instances started with `--autoreload` pick up each change and rebuild only
-the upstream that changed, without a restart. With the Gateway API provider on, it also turns
-Gateways, HTTPRoutes and GRPCRoutes into Pingap locations, plugins, certificates and upstreams.
+Pingap does not know about Kubernetes: its upstreams are fixed address lists, while pods come
+and go with every rollout and scale event. Without help, you either edit addresses by hand or
+point Pingap at a Service virtual IP, which hides the pods from Pingap's own load balancing,
+health checks and sticky sessions.
+
+`pingap-k8s` is a small Rust controller that runs in your cluster and closes that gap without
+changing Pingap:
+
+- **Endpoint discovery.** It keeps the upstreams in Pingap's etcd config storage in sync with
+  the ready pods of your Services.
+- **[Gateway API](https://gateway-api.sigs.k8s.io/) v1.7.** It turns Gateways, ListenerSets,
+  HTTPRoutes, GRPCRoutes, TLSRoutes and TCPRoutes into Pingap servers, locations, plugins,
+  certificates and upstreams, including CORS, client certificate validation and
+  BackendTLSPolicy.
+
+Pingap instances started with `--autoreload` apply each change without a restart. Each release
+is tested against one Pingap version (0.17.x with Pingap 0.17.0) and the official Gateway API
+conformance suite (see [Gateway API](#gateway-api)).
 
 <p align="center">
   <img src="docs/pingap-k8s-flow.svg" alt="pingap-k8s flow: the controller watches the Kubernetes API, writes pod addresses and routes into etcd, and Pingap reloads them and sends traffic straight to the pods" width="100%">
@@ -420,7 +432,8 @@ target = "service"
 
 The Gateway API provider (`gateway.enabled: true`, off by default) turns Gateway API v1.7.0
 Standard-channel resources into Pingap config in the same etcd prefix: GatewayClass, Gateway,
-ListenerSet, HTTPRoute, GRPCRoute, ReferenceGrant and BackendTLSPolicy. Install the CRDs first:
+ListenerSet, HTTPRoute, GRPCRoute, ReferenceGrant and BackendTLSPolicy, and with
+`gateway.l4Routes` also TLSRoute and TCPRoute. Install the CRDs first:
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
@@ -758,11 +771,14 @@ handshake.
 
 - Pingap applies these settings when it starts: until then the listener is `Programmed=False`
   with reason `Pending`. Restart the Pingap pods. Turning validation off also needs a restart.
-- The setting is per Pingap server. All HTTPS listeners on one server must ask for the same
-  validation, or none. The oldest Gateway wins; an HTTPS listener that asks for something else
-  gets `Accepted=False` with reason `ClientCertificateValidationConflict`. Give a Gateway with
-  its own validation a [server group](#server-groups). A server whose `tls_client_ca` was set by
-  hand is never changed: a listener that asks for validation on it is not accepted.
+- The setting is per Pingap server, so validation is only set when all HTTPS listeners on a
+  server ask for the same one. A listener that asks for none always wins, so turning validation
+  on for one Gateway never takes a shared server away from the others; otherwise the oldest
+  Gateway wins. A listener that does not get the validation it asks for gets `Accepted=False`
+  with reason `ClientCertificateValidationConflict`, so its routes are not served without it.
+  Give a Gateway with its own validation a [server group](#server-groups) or a
+  [generated server](#generated-servers). A server whose `tls_client_ca` was set by hand is
+  never changed: a listener that asks for validation on it is not accepted.
 - The controller marks the CA it writes with a first line `# pingap-k8s client CA, written
   <time>`; it removes only a CA with that mark.
 - `AllowInsecureFallback` writes `tls_client_auth = "optional"` and sets the Gateway condition
@@ -770,6 +786,9 @@ handshake.
   refuses a certificate that does not verify, so `GatewayFrontendClientCertificateValidationInsecureFallback`
   is not claimed.
 - Not supported: ClusterTrustBundle references, and validation on TLS listeners (TLSRoute).
+- `GatewayFrontendClientCertificateValidation` is not claimed as a supported feature: its
+  conformance tests expect the setting to apply without a Pingap restart, on servers shared
+  with other Gateways.
 
 ### ListenerSet
 
@@ -868,7 +887,7 @@ ignored.
 `status.supportedFeatures` of the GatewayClass:
 
 `BackendTLSPolicy`, `GRPCRoute`, `GRPCRouteNamedRouteRule`, `GRPCRouteRequestHeaderModifier`,
-`Gateway`, `GatewayBackendClientCertificate`, `GatewayFrontendClientCertificateValidation`,
+`Gateway`, `GatewayBackendClientCertificate`,
 `GatewayHTTPListenerIsolation`,
 `GatewayHTTPSListenerDetectMisdirectedRequests`, `GatewayPort8080`,
 `GatewayStaticAddresses`, `HTTPRoute`,
