@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.2 (2026-12-05)
 
 - `[etcd] record_history` (chart: `etcd.recordHistory`, off by default): controller writes
   record Pingap's config history the way admin saves do, so they show in the admin's history view.
