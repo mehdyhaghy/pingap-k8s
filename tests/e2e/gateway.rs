@@ -2996,22 +2996,43 @@ impl Front {
         })
     }
 
-    /// Writes `pem` to `path` in the client pod.
+    /// Writes `pem` to `path` in the client pod, then reads it back.
+    ///
+    /// The content goes in as a command argument, not on stdin: `kubectl exec -i` sometimes
+    /// drops stdin and still exits 0, which left an empty file behind and made the test wait
+    /// on requests that could not succeed.
     async fn put_file(&self, path: &str, pem: &str) -> anyhow::Result<()> {
-        let out = self
-            .kubectl
-            .exec_stdin(
-                &self.namespace,
-                &self.pod,
-                None,
-                &["sh", "-c", &format!("cat > {path}")],
-                pem.as_bytes(),
-            )
-            .await?;
-        if !out.success {
-            anyhow::bail!("writing {path}: {}", out.stderr.trim());
+        let write = format!("printf '%s' \"$1\" > {path}");
+        let mut last = String::new();
+        for _ in 0..3 {
+            let out = self
+                .kubectl
+                .exec(
+                    &self.namespace,
+                    &self.pod,
+                    None,
+                    &["sh", "-c", &write, "sh", pem],
+                )
+                .await?;
+            if !out.success {
+                last = format!("writing: {}", out.stderr.trim());
+                continue;
+            }
+            let back = self
+                .kubectl
+                .exec(&self.namespace, &self.pod, None, &["cat", path])
+                .await?;
+            if back.success && back.stdout == pem {
+                return Ok(());
+            }
+            last = format!(
+                "read back {} of {} bytes: {}",
+                back.stdout.len(),
+                pem.len(),
+                back.stderr.trim()
+            );
         }
-        Ok(())
+        anyhow::bail!("writing {path}: {last}")
     }
 }
 
@@ -4687,18 +4708,7 @@ async fn e2e_44_frontend_client_certificate_validation() {
             ("/tmp/e2e-t44-other.crt", &other_cert),
             ("/tmp/e2e-t44-other.key", &other_key),
         ] {
-            let out = front
-                .kubectl
-                .exec_stdin(
-                    &front.namespace,
-                    &front.pod,
-                    None,
-                    &["sh", "-c", &format!("cat > {file}")],
-                    pem.as_bytes(),
-                )
-                .await
-                .unwrap();
-            assert!(out.success, "{}", out.stderr);
+            front.put_file(file, pem).await.unwrap();
         }
         wait_for(
             "client with a certificate gets 200",

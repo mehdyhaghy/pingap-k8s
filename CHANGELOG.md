@@ -12,6 +12,9 @@
   The README now says so. Reproduced with kube-proxy `minSyncPeriod: 5s`.
 - e2e test 44 prints curl's error when a request gets no answer, and the CI diagnostics keep
   3000 log lines per container (200 before).
+- e2e tests copy certificate files into the client pod as a command argument and read them back.
+  Sending them on `kubectl exec` stdin sometimes left an empty file, which failed tests 36 and 44
+  at random.
 - `scripts/conformance.sh`: `CONF_PINGAP_TAG` runs the suite against another Pingap image tag,
   e.g. `0.17.0-rustls-full`.
 
