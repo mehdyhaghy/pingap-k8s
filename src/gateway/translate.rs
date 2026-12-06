@@ -29,6 +29,21 @@
 //! are all conflicted. HTTPS listeners of different Gateways with the same hostname and
 //! different certificates leave the choice of the certificate to Pingap.
 //!
+//! **Client certificate validation.** `spec.tls.frontend` of a Gateway (the `perPort`
+//! entry of a listener's port, else `default`) applies to its HTTPS listeners and those
+//! of its ListenerSets: the PEM bundles of the `ca.crt` of every valid ConfigMap
+//! reference become the `tls_client_ca` of the Pingap servers the listener is programmed
+//! on, `AllowValidOnly` `tls_client_auth = "require"` and `AllowInsecureFallback`
+//! `"optional"` (a client without a certificate is let in; Pingap still refuses one
+//! whose certificate does not verify). The setting is per server, so the HTTPS listeners
+//! on one server must all ask for the same validation (or none): the first listener in
+//! Gateway order (oldest Gateway first, its own listeners before its ListenerSets) sets
+//! it, a listener that asks for another one is not accepted
+//! ([`REASON_CLIENT_VALIDATION_CONFLICT`]), nor one that asks for validation on a server
+//! whose `tls_client_ca` was set by hand. Pingap applies a server's TLS settings when it
+//! starts: until every Ready Pingap pod started after the provider wrote them, the HTTPS
+//! listeners on that server are `Programmed: False` (`Pending`).
+//!
 //! **ListenerSets.** A ListenerSet whose parent Gateway allows it (`allowedListeners`,
 //! none by default) adds its listeners to that Gateway's servers: the Gateway's own
 //! listeners first, then the ListenerSets oldest first; a listener that is not distinct
@@ -128,7 +143,8 @@ use super::api::gateways::{
     Gateway, GatewayAllowedListenersNamespacesFrom, GatewayListeners,
     GatewayListenersAllowedRoutesNamespacesFrom, GatewayListenersTlsMode, GatewayStatus,
     GatewayStatusAddresses, GatewayStatusListeners, GatewayStatusListenersSupportedKinds,
-    GatewayTlsBackendClientCertificateRef,
+    GatewayTlsBackendClientCertificateRef, GatewayTlsFrontendDefaultValidationMode,
+    GatewayTlsFrontendPerPortTlsValidationMode,
 };
 use super::api::httproutes::{
     HttpRoute, HttpRouteParentRefs, HttpRouteRules, HttpRouteRulesFilters,
@@ -143,15 +159,18 @@ use super::api::listenersets::{
     ListenerSetStatusListenersSupportedKinds,
 };
 use super::api::referencegrants::ReferenceGrant;
-use super::backendtls::{BackendTlsPolicies, PortTls, Target, referenced_config_maps};
+use super::backendtls::{
+    BackendTlsPolicies, CA_CERT_KEY, KIND_CONFIG_MAP, PortTls, Target, referenced_config_maps,
+};
 use super::extended;
 use super::grpc;
 use super::l4;
 use super::model::{
-    BackendKind, CertificateEntry, Desired, ExternalUpstream, GATEWAY_GROUP, GatewayKey,
-    GeneratedServer, GeneratedStream, ListenerSetKey, LocationEntry, LocationOptions, ObjectKey,
-    PluginEntry, Referenced, RouteKey, RouteKind, SecretKey, ServerGeneration, ServerInfo,
-    StreamInfo, TranslateInput, TranslateOptions, is_owned,
+    BackendKind, CertificateEntry, ClientAuth, ConfigMapKey, Desired, ExternalUpstream,
+    GATEWAY_GROUP, GatewayKey, GeneratedServer, GeneratedStream, ListenerSetKey, LocationEntry,
+    LocationOptions, ObjectKey, PluginEntry, Referenced, RouteKey, RouteKind, SecretKey,
+    ServerGeneration, ServerInfo, StoredClientAuth, StreamInfo, TranslateInput, TranslateOptions,
+    is_owned,
 };
 use super::names;
 use super::tls;
@@ -170,15 +189,20 @@ pub const KIND_TCP_ROUTE: &str = "TCPRoute";
 pub const KIND_SERVICE: &str = "Service";
 pub const KIND_SECRET: &str = "Secret";
 
+/// `Accepted: False` reason of an HTTPS listener whose client certificate validation
+/// differs from the one already set on a Pingap server it shares.
+pub const REASON_CLIENT_VALIDATION_CONFLICT: &str = "ClientCertificateValidationConflict";
+
 /// The features of the Gateway API conformance suite this provider implements, sorted
 /// as `status.supportedFeatures` must be.
-pub const SUPPORTED_FEATURES: [&str; 35] = [
+pub const SUPPORTED_FEATURES: [&str; 36] = [
     "BackendTLSPolicy",
     "GRPCRoute",
     "GRPCRouteNamedRouteRule",
     "GRPCRouteRequestHeaderModifier",
     "Gateway",
     "GatewayBackendClientCertificate",
+    "GatewayFrontendClientCertificateValidation",
     "GatewayHTTPListenerIsolation",
     "GatewayHTTPSListenerDetectMisdirectedRequests",
     "GatewayPort8080",
@@ -250,7 +274,8 @@ pub fn valid_host(host: &str) -> Result<(), String> {
 
 /// The Services named by the backendRefs of every route with a parent of ours (allowed
 /// or not), the Secrets named by the HTTPS listeners and the backend client certificates
-/// of our Gateways, and the CA ConfigMaps of the BackendTLSPolicies of those Services.
+/// of our Gateways, the CA ConfigMaps of the BackendTLSPolicies of those Services and
+/// those of the client certificate validation of our Gateways.
 pub fn referenced(input: &TranslateInput<'_>) -> Referenced {
     let mut out = Referenced::default();
     let gateways = our_gateways(input);
@@ -356,6 +381,17 @@ pub fn referenced(input: &TranslateInput<'_>) -> Referenced {
         }
     }
     out.config_maps = referenced_config_maps(input.policies, &out.services);
+    for gateway in &gateways {
+        let namespace = gateway.metadata.namespace.clone().unwrap_or_default();
+        for validation in frontend_validations(gateway) {
+            for r in validation.refs {
+                if r.group.is_empty() && r.kind == KIND_CONFIG_MAP {
+                    out.config_maps
+                        .insert(ConfigMapKey::new(r.namespace.unwrap_or(&namespace), r.name));
+                }
+            }
+        }
+    }
     out
 }
 
@@ -382,6 +418,7 @@ pub fn translate(input: &TranslateInput<'_>) -> Desired {
                 tls: server.tls,
                 h2: true,
                 live: false,
+                client_auth: StoredClientAuth::None,
             });
         }
     }
@@ -408,6 +445,9 @@ pub fn translate(input: &TranslateInput<'_>) -> Desired {
     };
     let mut desired = translate_on(&input);
     desired.servers = wanted;
+    for (name, server) in &mut desired.servers {
+        server.client_auth = desired.server_client_auth.get(name).cloned();
+    }
     desired.streams = wanted_streams;
     desired
 }
@@ -500,6 +540,7 @@ fn wanted_listeners(
                         port,
                         tls,
                         listen: generation.listen.clone(),
+                        client_auth: None,
                     },
                 );
             }
@@ -612,6 +653,7 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
         .collect();
 
     let mut listeners: Vec<Listener<'_>> = Vec::new();
+    let mut claims = ServerClaims::new();
     let mut gateway_listeners: Vec<Vec<usize>> = Vec::new();
     let mut attached_sets: Vec<usize> = vec![0; gateways.len()];
     let mut set_states: Vec<SetState> = vec![SetState::NotAllowed; sets.len()];
@@ -635,6 +677,7 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
             ));
         }
         mark_conflicts(&mut listeners, &indices);
+        claim_client_auth(input.servers, &mut listeners, &indices, &mut claims);
         let accepted = gateway_accepts(&assigned[gi].placement, &indices, &listeners);
 
         // Its ListenerSets, oldest first, after its own listeners: a listener that is
@@ -673,6 +716,7 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
             // do not conflict the rest of this set too.
             mark_precedence_conflicts(&mut listeners, &earlier, &set_indices);
             mark_conflicts(&mut listeners, &set_indices);
+            claim_client_auth(input.servers, &mut listeners, &set_indices, &mut claims);
             let valid = set_indices
                 .iter()
                 .filter(|&&i| listeners[i].valid())
@@ -692,6 +736,11 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
         }
         gateway_listeners.push(indices);
     }
+    mark_pending_client_auth(input.servers, &mut listeners, &claims);
+    desired.server_client_auth = claims
+        .into_iter()
+        .filter_map(|(server, (auth, _))| Some((server, auth?)))
+        .collect();
 
     // ---- Routes ----
     // HTTPRoutes and GRPCRoutes (converted) in one list, oldest first.
@@ -2118,6 +2167,11 @@ struct Listener<'a> {
     /// Generated servers of `servers` Pingap does not listen with yet (it binds them
     /// when it starts).
     pending: Vec<String>,
+    /// The client certificate validation it asks for (an HTTPS listener).
+    client_auth: Option<ClientAuth>,
+    /// Servers of `servers` whose client certificate validation Pingap does not apply
+    /// yet (it reads it when it starts).
+    pending_auth: Vec<String>,
     attached: BTreeSet<(RouteKind, RouteKey)>,
     /// The accepted routes attached so far (oldest first) and their hosts here.
     served: Vec<(RouteKind, RouteKey, Vec<Option<String>>)>,
@@ -2190,6 +2244,8 @@ fn evaluate_listener<'a>(
         resolved: Ok(()),
         certs: Vec::new(),
         pending: Vec::new(),
+        client_auth: None,
+        pending_auth: Vec::new(),
         attached: BTreeSet::new(),
         served: Vec::new(),
     };
@@ -2408,30 +2464,20 @@ fn evaluate_l4_listener<'a>(
     listener
 }
 
-/// Checks client certificate validation (not supported) and resolves the
-/// `certificateRefs` of a listener that terminates TLS into `listener.certs`.
+/// Resolves the client certificate validation of an HTTPS listener (see
+/// [`resolve_client_validation`]) and the `certificateRefs` of a listener that
+/// terminates TLS into `listener.certs`.
 fn resolve_certificates(
     input: &TranslateInput<'_>,
     listener: &mut Listener<'_>,
     gateway: &Gateway,
 ) {
     let spec = listener.spec;
+    if spec.protocol == "HTTPS" {
+        resolve_client_validation(input, listener, gateway);
+    }
     {
         let listener_tls = spec.tls.as_ref();
-        let frontend = gateway.spec.tls.as_ref().and_then(|t| t.frontend.as_ref());
-        if frontend.is_some_and(|f| {
-            f.default.validation.is_some()
-                || f.per_port
-                    .iter()
-                    .flatten()
-                    .any(|p| p.port == spec.port && p.tls.validation.is_some())
-        }) {
-            listener.accepted = Err((
-                "UnsupportedValue",
-                "client certificate validation is not supported".into(),
-            ));
-            return;
-        }
         let refs = listener_tls.and_then(|t| t.certificate_refs.as_ref());
         let mut problem: Option<(&'static str, String)> = None;
         let mut note = |reason: &'static str, message: String| {
@@ -2497,6 +2543,279 @@ fn resolve_certificates(
             listener.resolved = Err(problem);
         }
     }
+}
+
+/// A `caCertificateRefs` entry of `spec.tls.frontend`.
+struct CaRef<'g> {
+    group: &'g str,
+    kind: &'g str,
+    name: &'g str,
+    namespace: Option<&'g str>,
+}
+
+/// One client certificate validation of `spec.tls.frontend`.
+struct FrontendValidation<'g> {
+    refs: Vec<CaRef<'g>>,
+    /// `AllowInsecureFallback`.
+    insecure: bool,
+}
+
+/// The `validation` of `default` or of a `perPort` entry: the two have the same fields
+/// in different generated types.
+macro_rules! frontend_validation_of {
+    ($v:expr, $insecure:expr) => {
+        FrontendValidation {
+            refs: $v
+                .ca_certificate_refs
+                .iter()
+                .map(|r| CaRef {
+                    group: &r.group,
+                    kind: &r.kind,
+                    name: &r.name,
+                    namespace: r.namespace.as_deref(),
+                })
+                .collect(),
+            insecure: $v.mode == Some($insecure),
+        }
+    };
+}
+
+/// The client certificate validation of the HTTPS listeners of `gateway` on `port`: the
+/// `perPort` entry of the port (none when it has no `validation`), else `default`.
+fn frontend_validation(gateway: &Gateway, port: i32) -> Option<FrontendValidation<'_>> {
+    let frontend = gateway.spec.tls.as_ref()?.frontend.as_ref()?;
+    match frontend.per_port.iter().flatten().find(|p| p.port == port) {
+        Some(entry) => entry.tls.validation.as_ref().map(|v| {
+            frontend_validation_of!(
+                v,
+                GatewayTlsFrontendPerPortTlsValidationMode::AllowInsecureFallback
+            )
+        }),
+        None => frontend.default.validation.as_ref().map(|v| {
+            frontend_validation_of!(
+                v,
+                GatewayTlsFrontendDefaultValidationMode::AllowInsecureFallback
+            )
+        }),
+    }
+}
+
+/// Every client certificate validation of `gateway`: `default` and the `perPort` ones.
+fn frontend_validations(gateway: &Gateway) -> Vec<FrontendValidation<'_>> {
+    let Some(frontend) = gateway.spec.tls.as_ref().and_then(|t| t.frontend.as_ref()) else {
+        return Vec::new();
+    };
+    let default = frontend.default.validation.as_ref().map(|v| {
+        frontend_validation_of!(
+            v,
+            GatewayTlsFrontendDefaultValidationMode::AllowInsecureFallback
+        )
+    });
+    let per_port = frontend.per_port.iter().flatten().filter_map(|entry| {
+        entry.tls.validation.as_ref().map(|v| {
+            frontend_validation_of!(
+                v,
+                GatewayTlsFrontendPerPortTlsValidationMode::AllowInsecureFallback
+            )
+        })
+    });
+    default.into_iter().chain(per_port).collect()
+}
+
+/// The client certificate validation of an HTTPS listener into `listener.client_auth`:
+/// the `ca.crt` bundles of its valid ConfigMap references (in another namespace only
+/// with a ReferenceGrant to the Gateway). An invalid reference makes `ResolvedRefs`
+/// false (`InvalidCACertificateKind`, `RefNotPermitted` or `InvalidCACertificateRef`);
+/// without a valid one the listener is not accepted (`NoValidCACertificate`).
+fn resolve_client_validation(
+    input: &TranslateInput<'_>,
+    listener: &mut Listener<'_>,
+    gateway: &Gateway,
+) {
+    let Some(validation) = frontend_validation(gateway, listener.spec.port) else {
+        return;
+    };
+    let namespace = gateway.metadata.namespace.clone().unwrap_or_default();
+    let mut bundle = String::new();
+    let mut problems: Vec<(&'static str, String)> = Vec::new();
+    for r in &validation.refs {
+        if !r.group.is_empty() || r.kind != KIND_CONFIG_MAP {
+            let shown = if r.group.is_empty() {
+                r.kind.to_string()
+            } else {
+                format!("{}/{}", r.group, r.kind)
+            };
+            problems.push((
+                "InvalidCACertificateKind",
+                format!(
+                    "caCertificateRef {} has the unsupported kind {shown} (only ConfigMap)",
+                    r.name
+                ),
+            ));
+            continue;
+        }
+        let key = ConfigMapKey::new(r.namespace.unwrap_or(&namespace), r.name);
+        if key.namespace != namespace
+            && !granted(
+                input.grants,
+                &namespace,
+                KIND_GATEWAY,
+                &key.namespace,
+                KIND_CONFIG_MAP,
+                &key.name,
+            )
+        {
+            problems.push((
+                "RefNotPermitted",
+                format!("no ReferenceGrant allows a reference to ConfigMap {key}"),
+            ));
+            continue;
+        }
+        let Some(object) = input.config_maps.get(&key) else {
+            problems.push((
+                "InvalidCACertificateRef",
+                format!("ConfigMap {key} does not exist"),
+            ));
+            continue;
+        };
+        let Some(text) = object.data.as_ref().and_then(|d| d.get(CA_CERT_KEY)) else {
+            problems.push((
+                "InvalidCACertificateRef",
+                format!("ConfigMap {key} has no {CA_CERT_KEY}"),
+            ));
+            continue;
+        };
+        match tls::ca_bundle(text) {
+            Ok(pem) => bundle.push_str(&pem),
+            Err(reason) => problems.push((
+                "InvalidCACertificateRef",
+                format!("{CA_CERT_KEY} of ConfigMap {key}: {reason}"),
+            )),
+        }
+    }
+    let message = problems
+        .iter()
+        .map(|(_, m)| m.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if let Some((reason, _)) = problems.first()
+        && listener.resolved.is_ok()
+    {
+        listener.resolved = Err((reason, format!("client certificate validation: {message}")));
+    }
+    if bundle.is_empty() {
+        listener.accepted = Err((
+            "NoValidCACertificate",
+            format!("no valid CA certificate for client certificate validation: {message}"),
+        ));
+        return;
+    }
+    listener.client_auth = Some(ClientAuth {
+        ca: bundle,
+        optional: validation.insecure,
+    });
+}
+
+/// The client certificate validation each Pingap server is set to so far, and the
+/// listener that set it.
+type ServerClaims = BTreeMap<String, (Option<ClientAuth>, String)>;
+
+/// Gives the servers of the accepted HTTPS listeners at `indices` the client
+/// certificate validation they ask for, in order: a listener whose servers already got
+/// another one from an earlier listener, or that asks for validation on a server whose
+/// `tls_client_ca` was set by hand, is not accepted.
+fn claim_client_auth(
+    servers: &[ServerInfo],
+    listeners: &mut [Listener<'_>],
+    indices: &[usize],
+    claims: &mut ServerClaims,
+) {
+    for &i in indices {
+        let l = &listeners[i];
+        if !(l.tls && l.l4.is_none() && l.accepted.is_ok() && l.conflicted.is_none()) {
+            continue;
+        }
+        let wanted = &l.client_auth;
+        let mut problem = None;
+        for name in &l.servers {
+            let by_hand = servers
+                .iter()
+                .any(|s| &s.name == name && s.client_auth == StoredClientAuth::ByHand);
+            if wanted.is_some() && by_hand {
+                problem = Some(format!(
+                    "Pingap server {name} has a tls_client_ca set by hand, which the controller \
+                     does not change; put this Gateway in a server group of its own"
+                ));
+                break;
+            }
+            if let Some((claimed, by)) = claims.get(name)
+                && claimed != wanted
+            {
+                problem = Some(format!(
+                    "Pingap server {name} is shared with listener {by}, which asks for {}; \
+                     client certificate validation is set per Pingap server: put this \
+                     Gateway in a server group of its own",
+                    match claimed {
+                        None => "no client certificate validation",
+                        Some(_) => "another client certificate validation",
+                    }
+                ));
+                break;
+            }
+        }
+        if let Some(problem) = problem {
+            listeners[i].accepted = Err((REASON_CLIENT_VALIDATION_CONFLICT, problem));
+            continue;
+        }
+        let by = if l.owner.kind == KIND_GATEWAY {
+            format!("{} of Gateway {}", l.spec.name, l.owner.gateway)
+        } else {
+            format!(
+                "{} of a ListenerSet in namespace {} (Gateway {})",
+                l.spec.name, l.owner.namespace, l.owner.gateway
+            )
+        };
+        for name in &l.servers {
+            claims
+                .entry(name.clone())
+                .or_insert_with(|| (wanted.clone(), by.clone()));
+        }
+    }
+}
+
+/// The servers of each accepted HTTPS listener whose stored client certificate
+/// validation is not the one claimed for it, or not applied by Pingap yet.
+fn mark_pending_client_auth(
+    servers: &[ServerInfo],
+    listeners: &mut [Listener<'_>],
+    claims: &ServerClaims,
+) {
+    for l in listeners.iter_mut() {
+        if !(l.tls && l.l4.is_none() && l.accepted.is_ok() && l.conflicted.is_none()) {
+            continue;
+        }
+        let pending: Vec<String> = l
+            .servers
+            .iter()
+            .filter(|name| !l.pending.contains(name))
+            .filter(|name| {
+                let wanted = claims.get(*name).and_then(|(c, _)| c.as_ref());
+                let stored = servers.iter().find(|s| &s.name == *name);
+                match stored.map(|s| &s.client_auth) {
+                    None | Some(StoredClientAuth::ByHand) => false,
+                    Some(StoredClientAuth::None) => wanted.is_some(),
+                    Some(StoredClientAuth::Owned { auth, live }) => !*live || wanted != Some(auth),
+                }
+            })
+            .cloned()
+            .collect();
+        l.pending_auth = pending;
+    }
+}
+
+/// Whether a client certificate validation of `gateway` uses `AllowInsecureFallback`.
+fn insecure_frontend_validation(gateway: &Gateway) -> bool {
+    frontend_validations(gateway).iter().any(|v| v.insecure)
 }
 
 fn route_kind(kind: &str) -> GatewayStatusListenersSupportedKinds {
@@ -2764,10 +3083,21 @@ fn gateway_status(
             })
             .collect()
     });
+    let mut conditions = vec![accepted, programmed, resolved];
+    if insecure_frontend_validation(gateway) {
+        conditions.push(cond(
+            "InsecureFrontendValidationMode",
+            true,
+            "ConfigurationChanged",
+            "Client certificate validation uses AllowInsecureFallback: clients without a \
+             certificate are let in (Pingap still refuses a certificate that does not verify)",
+            generation,
+        ));
+    }
     GatewayStatus {
         addresses,
         attached_listener_sets: Some(i32::try_from(attached_sets).unwrap_or(i32::MAX)),
-        conditions: Some(vec![accepted, programmed, resolved]),
+        conditions: Some(conditions),
         listeners: Some(listener_statuses),
     }
 }
@@ -2807,44 +3137,58 @@ fn listener_conditions(l: &Listener<'_>, generation: Option<i64>) -> Vec<Conditi
         ),
         Err((reason, message)) => cond("ResolvedRefs", false, reason, message, generation),
     });
-    conditions.push(if l.programmed() && !l.pending.is_empty() {
-        cond(
-            "Programmed",
-            false,
-            "Pending",
-            &if l.l4.is_some() {
-                format!(
-                    "Pingap stream(s) {} were generated for this listener; Pingap listens on \
+    conditions.push(
+        if l.programmed() && l.pending.is_empty() && !l.pending_auth.is_empty() {
+            cond(
+                "Programmed",
+                false,
+                "Pending",
+                &format!(
+                    "the client certificate validation of Pingap server(s) {} changed; Pingap \
+                 applies it once it restarts: restart the Pingap pods",
+                    l.pending_auth.join(", ")
+                ),
+                generation,
+            )
+        } else if l.programmed() && !l.pending.is_empty() {
+            cond(
+                "Programmed",
+                false,
+                "Pending",
+                &if l.l4.is_some() {
+                    format!(
+                        "Pingap stream(s) {} were generated for this listener; Pingap listens on \
                      a new stream once it restarts: restart the Pingap pods",
-                    l.pending.join(", ")
-                )
-            } else {
-                format!(
-                    "Pingap server(s) {} were generated for this listener; Pingap listens on \
+                        l.pending.join(", ")
+                    )
+                } else {
+                    format!(
+                        "Pingap server(s) {} were generated for this listener; Pingap listens on \
                      a new server once it restarts: restart the Pingap pods",
-                    l.pending.join(", ")
-                )
-            },
-            generation,
-        )
-    } else if l.programmed() {
-        cond(
-            "Programmed",
-            true,
-            "Programmed",
-            "Listener is programmed",
-            generation,
-        )
-    } else {
-        let (reason, why) = match (&l.conflicted, &l.accepted) {
-            (Some((reason, m)), _) => (*reason, m.clone()),
-            (None, Err((_, m))) => ("Invalid", m.clone()),
-            _ if l.supported_kinds.is_empty() => ("Invalid", "no supported route kind".into()),
-            _ if !l.active => ("Invalid", "not served: no address".into()),
-            _ => ("Invalid", "no usable certificate".into()),
-        };
-        cond("Programmed", false, reason, &why, generation)
-    });
+                        l.pending.join(", ")
+                    )
+                },
+                generation,
+            )
+        } else if l.programmed() {
+            cond(
+                "Programmed",
+                true,
+                "Programmed",
+                "Listener is programmed",
+                generation,
+            )
+        } else {
+            let (reason, why) = match (&l.conflicted, &l.accepted) {
+                (Some((reason, m)), _) => (*reason, m.clone()),
+                (None, Err((_, m))) => ("Invalid", m.clone()),
+                _ if l.supported_kinds.is_empty() => ("Invalid", "no supported route kind".into()),
+                _ if !l.active => ("Invalid", "not served: no address".into()),
+                _ => ("Invalid", "no usable certificate".into()),
+            };
+            cond("Programmed", false, reason, &why, generation)
+        },
+    );
     conditions
 }
 
@@ -4652,6 +4996,7 @@ mod tests {
             tls,
             h2: false,
             live: true,
+            client_auth: StoredClientAuth::None,
         }
     }
 
@@ -9411,7 +9756,8 @@ mod tests {
             GeneratedServer {
                 port: 8081,
                 tls: false,
-                listen: "[::]".into()
+                listen: "[::]".into(),
+                client_auth: None,
             }
         );
         assert_eq!(
@@ -10226,5 +10572,554 @@ mod tests {
         w.streams = vec![stream("db", &[5432], false)];
         let d = w.run();
         assert!(d.servers.is_empty(), "{:?}", d.servers);
+    }
+
+    // ---- client certificate validation (spec.tls.frontend) ----
+
+    fn with_frontend(mut g: Gateway, frontend: Value) -> Gateway {
+        g.spec.tls = Some(serde_json::from_value(json!({ "frontend": frontend })).unwrap());
+        g
+    }
+
+    fn validation(refs: Value) -> Value {
+        json!({"validation": {"caCertificateRefs": refs}})
+    }
+
+    fn ca_ref(name: &str) -> Value {
+        json!({"group": "", "kind": "ConfigMap", "name": name})
+    }
+
+    /// A self-signed CA certificate, other than `cert_pem`.
+    fn other_ca() -> String {
+        rcgen::generate_simple_self_signed(vec!["other-ca".to_string()])
+            .unwrap()
+            .cert
+            .pem()
+    }
+
+    impl World {
+        fn ca_map(&mut self, ns: &str, name: &str, pem: &str) {
+            self.config_maps.insert(
+                ObjectKey::new(ns, name),
+                Arc::new(
+                    serde_json::from_value(json!({
+                        "metadata": {"namespace": ns, "name": name},
+                        "data": {"ca.crt": pem},
+                    }))
+                    .unwrap(),
+                ),
+            );
+        }
+    }
+
+    /// Gateway `name` with an HTTPS listener `https` on 443 and an HTTP listener `http`
+    /// on 80, with `frontend` (none when null), and the Secret `tls`.
+    fn mtls_gateway(name: &str, age: i64, frontend: Value) -> Gateway {
+        let g = gateway(
+            "ns",
+            name,
+            age,
+            json!([
+                https_listener("https", None, "tls"),
+                http_listener("http", 80, None)
+            ]),
+        );
+        if frontend.is_null() {
+            g
+        } else {
+            with_frontend(g, frontend)
+        }
+    }
+
+    fn ca_auth(pem: &str, optional: bool) -> ClientAuth {
+        ClientAuth {
+            ca: tls::ca_bundle(pem).unwrap(),
+            optional,
+        }
+    }
+
+    fn listener_message(d: &Desired, gw: &str, listener: &str, type_: &str) -> String {
+        condition(&listener_status(d, gw, listener).conditions, type_)
+            .message
+            .clone()
+    }
+
+    #[test]
+    fn frontend_validation_sets_the_client_ca_of_the_https_server() {
+        let mut w = World::new()
+            .gw(mtls_gateway(
+                "gw",
+                0,
+                json!({"default": validation(json!([ca_ref("ca")]))}),
+            ))
+            .rt(catch_all("r", "gw", 0, "web"));
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let d = w.run();
+        assert_eq!(
+            d.server_client_auth,
+            BTreeMap::from([("https".to_string(), ca_auth(cert_pem(), false))])
+        );
+        assert!(
+            d.referenced
+                .config_maps
+                .contains(&ObjectKey::new("ns", "ca"))
+        );
+        for t in ["Accepted", "ResolvedRefs"] {
+            assert_eq!(listener_cond(&d, "gw", "https", t).0, "True", "{t}");
+        }
+        // Not stored yet: Pingap applies it when it restarts.
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "Programmed"),
+            tf("False", "Pending")
+        );
+        let message = listener_message(&d, "gw", "https", "Programmed");
+        assert!(message.contains("Pingap server(s) https"), "{message}");
+        assert!(message.contains("restart the Pingap pods"), "{message}");
+        // The routes are served meanwhile, and HTTP is not affected.
+        assert_eq!(locations(&d, "https").len(), 1);
+        assert_eq!(
+            listener_cond(&d, "gw", "http", "Programmed"),
+            tf("True", "Programmed")
+        );
+        assert!(
+            gateway_conditions(&d, "gw")
+                .iter()
+                .all(|c| c.type_ != "InsecureFrontendValidationMode")
+        );
+
+        // Stored and applied: programmed.
+        let https = w.servers.iter_mut().find(|s| s.name == "https").unwrap();
+        https.client_auth = StoredClientAuth::Owned {
+            auth: ca_auth(cert_pem(), false),
+            live: true,
+        };
+        let d = w.run();
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "Programmed"),
+            tf("True", "Programmed")
+        );
+        // Stored but Pingap has not restarted since.
+        let https = w.servers.iter_mut().find(|s| s.name == "https").unwrap();
+        https.client_auth = StoredClientAuth::Owned {
+            auth: ca_auth(cert_pem(), false),
+            live: false,
+        };
+        assert_eq!(
+            listener_cond(&w.run(), "gw", "https", "Programmed"),
+            tf("False", "Pending")
+        );
+        // Another CA stored: pending again.
+        let https = w.servers.iter_mut().find(|s| s.name == "https").unwrap();
+        https.client_auth = StoredClientAuth::Owned {
+            auth: ca_auth(&other_ca(), false),
+            live: true,
+        };
+        assert_eq!(
+            listener_cond(&w.run(), "gw", "https", "Programmed"),
+            tf("False", "Pending")
+        );
+    }
+
+    fn gateway_conditions<'d>(d: &'d Desired, gw: &str) -> &'d [Condition] {
+        d.status.gateways[&ObjectKey::new("ns", gw)]
+            .conditions
+            .as_deref()
+            .unwrap()
+    }
+
+    #[test]
+    fn invalid_default_validation_only_affects_https_listeners() {
+        // As the conformance test GatewayFrontendInvalidDefaultClientCertificateValidation.
+        let mut w = World::new()
+            .gw(mtls_gateway(
+                "gw",
+                0,
+                json!({
+                    "default": validation(json!([ca_ref("does-not-exist")])),
+                    "perPort": [{"port": 80, "tls": validation(json!([ca_ref("ca")]))}],
+                }),
+            ))
+            .rt(catch_all("r", "gw", 0, "web"));
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let d = w.run();
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "ResolvedRefs"),
+            tf("False", "InvalidCACertificateRef")
+        );
+        assert!(
+            listener_message(&d, "gw", "https", "ResolvedRefs")
+                .contains("ConfigMap ns/does-not-exist does not exist")
+        );
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "Accepted"),
+            tf("False", "NoValidCACertificate")
+        );
+        assert_eq!(listener_cond(&d, "gw", "https", "Programmed").0, "False");
+        assert!(d.server_locations["https"].is_empty());
+        assert!(d.certificates.is_empty());
+        for t in ["Accepted", "ResolvedRefs", "Programmed"] {
+            assert_eq!(listener_cond(&d, "gw", "http", t).0, "True", "{t}");
+        }
+        assert_eq!(locations(&d, "http").len(), 1);
+        assert!(d.server_client_auth.is_empty());
+    }
+
+    #[test]
+    fn ca_certificate_ref_problems() {
+        let mut w = World::new();
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        w.ca_map("other", "ca", cert_pem());
+        w.ca_map("ns", "bad", "not a certificate");
+        let run = |w: &World, refs: Value| {
+            let mut w = w.clone_world();
+            w.gateways = vec![Arc::new(mtls_gateway(
+                "gw",
+                0,
+                json!({"default": validation(refs)}),
+            ))];
+            w.run()
+        };
+
+        let d = run(&w, json!([{"group": "", "kind": "Secret", "name": "ca"}]));
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "ResolvedRefs"),
+            tf("False", "InvalidCACertificateKind")
+        );
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "Accepted"),
+            tf("False", "NoValidCACertificate")
+        );
+
+        let d = run(&w, json!([ca_ref("bad")]));
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "ResolvedRefs"),
+            tf("False", "InvalidCACertificateRef")
+        );
+
+        let cross = json!([{"group": "", "kind": "ConfigMap", "name": "ca", "namespace": "other"}]);
+        let d = run(&w, cross.clone());
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "ResolvedRefs"),
+            tf("False", "RefNotPermitted")
+        );
+        assert!(
+            d.referenced
+                .config_maps
+                .contains(&ObjectKey::new("other", "ca"))
+        );
+        w.grants.push(Arc::new(grant(
+            "other",
+            "Gateway",
+            "ns",
+            "ConfigMap",
+            Some("ca"),
+        )));
+        let d = run(&w, cross);
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "ResolvedRefs"),
+            tf("True", "ResolvedRefs")
+        );
+        assert_eq!(d.server_client_auth["https"], ca_auth(cert_pem(), false));
+
+        // One valid reference of two: used, but ResolvedRefs is false.
+        let other = other_ca();
+        w.ca_map("ns", "second", &other);
+        let d = run(
+            &w,
+            json!([ca_ref("ca"), ca_ref("missing"), ca_ref("second")]),
+        );
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "Accepted"),
+            tf("True", "Accepted")
+        );
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "ResolvedRefs"),
+            tf("False", "InvalidCACertificateRef")
+        );
+        // Several references: the bundles are concatenated.
+        let both = format!(
+            "{}{}",
+            tls::ca_bundle(cert_pem()).unwrap(),
+            tls::ca_bundle(&other).unwrap()
+        );
+        assert_eq!(d.server_client_auth["https"].ca, both);
+    }
+
+    #[test]
+    fn per_port_validation_overrides_the_default() {
+        let mut w = World::new();
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        w.ca_map("ns", "other", &other_ca());
+        // A perPort entry without validation turns it off on its port.
+        let mut v = w.clone_world().gw(mtls_gateway(
+            "gw",
+            0,
+            json!({
+                "default": validation(json!([ca_ref("ca")])),
+                "perPort": [{"port": 443, "tls": {}}],
+            }),
+        ));
+        v.secret("ns", "tls");
+        assert!(v.run().server_client_auth.is_empty());
+        // Another port's entry leaves the default.
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway(
+                "gw",
+                0,
+                json!({
+                    "default": validation(json!([ca_ref("ca")])),
+                    "perPort": [{"port": 8443, "tls": validation(json!([ca_ref("other")]))}],
+                }),
+            ))
+            .run();
+        assert_eq!(d.server_client_auth["https"], ca_auth(cert_pem(), false));
+        // The entry of the port wins.
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway(
+                "gw",
+                0,
+                json!({
+                    "default": validation(json!([ca_ref("ca")])),
+                    "perPort": [{"port": 443, "tls": validation(json!([ca_ref("other")]))}],
+                }),
+            ))
+            .run();
+        assert_eq!(
+            d.server_client_auth["https"],
+            ca_auth(&other_ca_of(&w), false)
+        );
+    }
+
+    fn other_ca_of(w: &World) -> String {
+        w.config_maps[&ObjectKey::new("ns", "other")]
+            .data
+            .as_ref()
+            .unwrap()["ca.crt"]
+            .clone()
+    }
+
+    #[test]
+    fn insecure_fallback_is_optional_and_reported() {
+        let mut w = World::new().gw(mtls_gateway(
+            "gw",
+            0,
+            json!({"default": {"validation": {
+                "caCertificateRefs": [ca_ref("ca")], "mode": "AllowInsecureFallback",
+            }}}),
+        ));
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let d = w.run();
+        assert_eq!(d.server_client_auth["https"], ca_auth(cert_pem(), true));
+        assert_eq!(
+            gateway_cond(&d, "gw", "InsecureFrontendValidationMode"),
+            tf("True", "ConfigurationChanged")
+        );
+        // Through a perPort entry for a port without listener too.
+        let mut w = World::new().gw(mtls_gateway(
+            "gw",
+            0,
+            json!({
+                "default": validation(json!([ca_ref("ca")])),
+                "perPort": [{"port": 9443, "tls": {"validation": {
+                    "caCertificateRefs": [ca_ref("ca")], "mode": "AllowInsecureFallback",
+                }}}],
+            }),
+        ));
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let d = w.run();
+        assert!(!d.server_client_auth["https"].optional);
+        assert_eq!(
+            gateway_cond(&d, "gw", "InsecureFrontendValidationMode"),
+            tf("True", "ConfigurationChanged")
+        );
+    }
+
+    #[test]
+    fn gateways_sharing_a_server_must_agree_on_validation() {
+        let mut w = World::new();
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        w.ca_map("ns", "other", &other_ca());
+        let with_ca = |name: &str| json!({"default": validation(json!([ca_ref(name)]))});
+
+        // The older Gateway asks for none: the newer one's HTTPS listener loses.
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway("old", 0, Value::Null))
+            .gw(mtls_gateway("young", 1, with_ca("ca")))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "old", "https", "Accepted"),
+            tf("True", "Accepted")
+        );
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted"),
+            tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
+        );
+        let message = listener_message(&d, "young", "https", "Accepted");
+        assert!(message.contains("Pingap server https"), "{message}");
+        assert!(message.contains("https of Gateway ns/old"), "{message}");
+        assert!(message.contains("server group"), "{message}");
+        assert_eq!(
+            listener_cond(&d, "young", "http", "Accepted"),
+            tf("True", "Accepted")
+        );
+        assert!(d.server_client_auth.is_empty());
+
+        // The older one asks for it: it wins.
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway("old", 0, with_ca("ca")))
+            .gw(mtls_gateway("young", 1, Value::Null))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted"),
+            tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
+        );
+        assert_eq!(d.server_client_auth["https"], ca_auth(cert_pem(), false));
+
+        // Another CA conflicts too; the same one does not.
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway("old", 0, with_ca("ca")))
+            .gw(mtls_gateway("young", 1, with_ca("other")))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted").1,
+            REASON_CLIENT_VALIDATION_CONFLICT
+        );
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway("old", 0, with_ca("ca")))
+            .gw(mtls_gateway("young", 1, with_ca("ca")))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted"),
+            tf("True", "Accepted")
+        );
+    }
+
+    #[test]
+    fn a_server_group_keeps_validation_to_its_gateway() {
+        let mut w = grouped_world()
+            .gw(mtls_gateway(
+                "old",
+                0,
+                json!({"default": validation(json!([ca_ref("ca")]))}),
+            ))
+            .gw(mtls_gateway("young", 1, Value::Null));
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let d = w.run();
+        for gw in ["old", "young"] {
+            assert_eq!(
+                listener_cond(&d, gw, "https", "Accepted"),
+                tf("True", "Accepted")
+            );
+        }
+        assert_eq!(
+            d.server_client_auth,
+            BTreeMap::from([("gw-a-tls".to_string(), ca_auth(cert_pem(), false))])
+        );
+    }
+
+    #[test]
+    fn a_client_ca_set_by_hand_is_not_replaced() {
+        let mut w = World::new();
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        w.servers
+            .iter_mut()
+            .find(|s| s.name == "https")
+            .unwrap()
+            .client_auth = StoredClientAuth::ByHand;
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway(
+                "gw",
+                0,
+                json!({"default": validation(json!([ca_ref("ca")]))}),
+            ))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "Accepted"),
+            tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
+        );
+        assert!(listener_message(&d, "gw", "https", "Accepted").contains("set by hand"));
+        assert!(d.server_client_auth.is_empty());
+        // A Gateway without validation uses the server as it is.
+        let d = w.gw(mtls_gateway("gw", 0, Value::Null)).run();
+        assert_eq!(
+            listener_cond(&d, "gw", "https", "Programmed"),
+            tf("True", "Programmed")
+        );
+    }
+
+    #[test]
+    fn listener_set_listeners_follow_their_gateway() {
+        let parent = with_frontend(
+            {
+                let mut g = parent_gateway("Same");
+                g.spec.listeners.clear();
+                g.spec
+                    .listeners
+                    .push(serde_json::from_value(http_listener("gw", 80, None)).unwrap());
+                g
+            },
+            json!({"default": validation(json!([ca_ref("ca")]))}),
+        );
+        let mut w = World::new().gw(parent).ls(listener_set(
+            "ns",
+            "set",
+            1,
+            json!({"name": "gw"}),
+            json!([https_listener("tls", Some("set.example.com"), "tls")]),
+        ));
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let d = w.run();
+        assert_eq!(d.server_client_auth["https"], ca_auth(cert_pem(), false));
+    }
+
+    #[test]
+    fn generated_https_server_gets_the_client_ca() {
+        let mut w = generating_world().gw(gateway(
+            "ns",
+            "gw",
+            0,
+            json!([{
+                "name": "alt", "port": 8443, "protocol": "HTTPS",
+                "tls": {"certificateRefs": [{"name": "tls"}]},
+            }]),
+        ));
+        w.gateways = vec![Arc::new(with_frontend(
+            (*w.gateways[0]).clone(),
+            json!({"default": validation(json!([ca_ref("ca")]))}),
+        ))];
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let d = w.run();
+        assert_eq!(
+            d.servers["k8s-https-8443"].client_auth,
+            Some(ca_auth(cert_pem(), false))
+        );
+    }
+
+    #[test]
+    fn frontend_validation_is_a_supported_feature() {
+        assert!(SUPPORTED_FEATURES.contains(&"GatewayFrontendClientCertificateValidation"));
+        assert!(
+            !SUPPORTED_FEATURES
+                .contains(&"GatewayFrontendClientCertificateValidationInsecureFallback")
+        );
+        assert!(SUPPORTED_FEATURES.windows(2).all(|p| p[0] < p[1]));
     }
 }

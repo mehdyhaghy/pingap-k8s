@@ -110,7 +110,7 @@ The chart validates values against `values.schema.json` (unknown keys are reject
 | Object | Notes |
 |---|---|
 | ServiceAccount | used only by the controller |
-| Role + RoleBinding **per namespace** | `get/list/watch` on `services` and `endpointslices`. Namespaces come from `rbac.namespaces`, `gateway.namespaces` (with `gateway.enabled`) and every namespace in `config.upstreams` (`rbac.fromConfig: true`). With `events.enabled`, also `create/patch` on `events.k8s.io` `events` there and in the release namespace. With `gateway.enabled`, also `get/list/watch` on `secrets` (listener certificates, limited by `gateway.secretNames`) and `configmaps` (BackendTLSPolicy CA bundles, limited by `gateway.configMapNames`) in `gateway.namespaces`. |
+| Role + RoleBinding **per namespace** | `get/list/watch` on `services` and `endpointslices`. Namespaces come from `rbac.namespaces`, `gateway.namespaces` (with `gateway.enabled`) and every namespace in `config.upstreams` (`rbac.fromConfig: true`). With `events.enabled`, also `create/patch` on `events.k8s.io` `events` there and in the release namespace. With `gateway.enabled`, also `get/list/watch` on `secrets` (listener certificates, limited by `gateway.secretNames`) and `configmaps` (BackendTLSPolicy and Gateway client validation CA bundles, limited by `gateway.configMapNames`) in `gateway.namespaces`. |
 | ClusterRole + ClusterRoleBinding | only with `gateway.enabled`: `get/list/watch` on `gatewayclasses`, `gateways`, `listenersets`, `httproutes`, `grpcroutes`, `referencegrants` and `backendtlspolicies` (with `gateway.l4Routes` also `tlsroutes` and `tcproutes`); `patch` on the `/status` of all of them but `referencegrants`; `list/watch` on `namespaces`. Nothing else. |
 | GatewayClass | only with `gateway.enabled` (`gateway.className`, default `pingap`) |
 | ConfigMap | the controller config, rendered as TOML from `config` (or a Secret with `config.useSecret: true`) |
@@ -747,6 +747,30 @@ rules:
   A pod that leaves `addrs` (scale-down, rollout) loses its sessions: affinity is a
   preference, not a guarantee.
 
+### Client certificate validation
+
+`spec.tls.frontend` of a Gateway (`default`, or the `perPort` entry of a listener's port) applies
+to its HTTPS listeners and those of its ListenerSets. The `ca.crt` of each referenced ConfigMap
+(another namespace needs a ReferenceGrant to the Gateway; several references are joined into one
+bundle) becomes the `tls_client_ca` of the Pingap servers the listener is on. `AllowValidOnly`
+writes `tls_client_auth = "require"`: a client without a valid certificate fails the TLS
+handshake.
+
+- Pingap applies these settings when it starts: until then the listener is `Programmed=False`
+  with reason `Pending`. Restart the Pingap pods. Turning validation off also needs a restart.
+- The setting is per Pingap server. All HTTPS listeners on one server must ask for the same
+  validation, or none. The oldest Gateway wins; an HTTPS listener that asks for something else
+  gets `Accepted=False` with reason `ClientCertificateValidationConflict`. Give a Gateway with
+  its own validation a [server group](#server-groups). A server whose `tls_client_ca` was set by
+  hand is never changed: a listener that asks for validation on it is not accepted.
+- The controller marks the CA it writes with a first line `# pingap-k8s client CA, written
+  <time>`; it removes only a CA with that mark.
+- `AllowInsecureFallback` writes `tls_client_auth = "optional"` and sets the Gateway condition
+  `InsecureFrontendValidationMode`. A client without a certificate gets in, but Pingap still
+  refuses a certificate that does not verify, so `GatewayFrontendClientCertificateValidationInsecureFallback`
+  is not claimed.
+- Not supported: ClusterTrustBundle references, and validation on TLS listeners (TLSRoute).
+
 ### ListenerSet
 
 Gateways accept ListenerSets through `allowedListeners` (none by default). Their listeners join
@@ -844,7 +868,8 @@ ignored.
 `status.supportedFeatures` of the GatewayClass:
 
 `BackendTLSPolicy`, `GRPCRoute`, `GRPCRouteNamedRouteRule`, `GRPCRouteRequestHeaderModifier`,
-`Gateway`, `GatewayBackendClientCertificate`, `GatewayHTTPListenerIsolation`,
+`Gateway`, `GatewayBackendClientCertificate`, `GatewayFrontendClientCertificateValidation`,
+`GatewayHTTPListenerIsolation`,
 `GatewayHTTPSListenerDetectMisdirectedRequests`, `GatewayPort8080`,
 `GatewayStaticAddresses`, `HTTPRoute`,
 `HTTPRoute303RedirectStatusCode`, `HTTPRoute307RedirectStatusCode`,

@@ -51,8 +51,8 @@ use tracing::{debug, info, warn};
 use crate::config::{Config, UpstreamConfig};
 use crate::gateway::model::{
     ApplyOutcome, Desired, GatewaySource, GeneratedUpstreams, ObjectKey, PingapStore, Plan,
-    Referenced, SecretSource, ServerGeneration, ServerInfo, StatusPublisher, Stored, StreamInfo,
-    TranslateInput, TranslateOptions, is_owned,
+    Referenced, SecretSource, ServerGeneration, ServerInfo, StatusPublisher, Stored,
+    StoredClientAuth, StreamInfo, TranslateInput, TranslateOptions, is_owned,
 };
 use crate::gateway::{plan, render, translate};
 use crate::leader::NotLeader;
@@ -825,7 +825,8 @@ fn plugin_names(stored: &Stored) -> BTreeSet<String> {
 }
 
 /// The stored servers a listener can be mapped onto. A generated one is live once
-/// every Ready Pingap pod started after it was written (see [`pods_started_after`]).
+/// every Ready Pingap pod started after it was written (see [`pods_started_after`]); the
+/// client certificate validation the provider wrote into a server is live the same way.
 fn server_infos(stored: &Stored, pingap_pods: &[Arc<Pod>]) -> Vec<ServerInfo> {
     stored
         .servers
@@ -837,11 +838,17 @@ fn server_infos(stored: &Stored, pingap_pods: &[Arc<Pod>]) -> Vec<ServerInfo> {
                     server = name,
                     "server has no readable addr; not used for listeners"
                 ),
-                Some(info) if is_owned(name) => {
-                    info.live = render::server_written_at(&entry.value, name)
-                        .is_none_or(|written| pods_started_after(pingap_pods, written));
+                Some(info) => {
+                    if is_owned(name) {
+                        info.live = render::server_written_at(&entry.value, name)
+                            .is_none_or(|written| pods_started_after(pingap_pods, written));
+                    }
+                    // Pingap reads the TLS settings of a server when it starts.
+                    if let StoredClientAuth::Owned { live, .. } = &mut info.client_auth {
+                        *live = render::client_auth_written_at(&entry.value, name)
+                            .is_none_or(|written| pods_started_after(pingap_pods, written));
+                    }
                 }
-                Some(_) => {}
             }
             info
         })
@@ -1682,6 +1689,7 @@ mod tests {
                     port: 8081,
                     tls: false,
                     listen: "[::]".into(),
+                    client_auth: None,
                 },
                 &[],
                 written,
@@ -1700,6 +1708,30 @@ mod tests {
         assert_eq!(
             live(&[pingap_pod(true, &[after])]),
             vec![("http".into(), true), ("k8s-http-8081".into(), true)]
+        );
+
+        // The client CA the provider wrote into a hand-made server, the same way.
+        let auth = crate::gateway::model::ClientAuth {
+            ca: "PEM\n".into(),
+            optional: false,
+        };
+        let https = "[servers.https]\naddr = \"[::]:443\"\nglobal_certificates = true\n";
+        let https = render::replace_owned_client_auth(https, "https", Some(&auth), written)
+            .unwrap()
+            .unwrap();
+        let mut with_https = Stored::default();
+        with_https.servers.insert("https".into(), entry(https));
+        let auth_live = |pods: &[Arc<Pod>]| server_infos(&with_https, pods)[0].client_auth.clone();
+        assert_eq!(
+            auth_live(&[pingap_pod(true, &[before])]),
+            StoredClientAuth::Owned {
+                auth: auth.clone(),
+                live: false
+            }
+        );
+        assert_eq!(
+            auth_live(&[pingap_pod(true, &[after])]),
+            StoredClientAuth::Owned { auth, live: true }
         );
 
         // Streams the same way.

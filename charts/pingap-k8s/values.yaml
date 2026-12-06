@@ -66,7 +66,8 @@ gateway:
   # ["web-tls"]. Empty: every Secret in those namespaces.
   secretNames: []
   # The gateway namespaces also get get/list/watch on configmaps, for the CA
-  # certificates (ca.crt) of BackendTLSPolicies. Restrict it to these names
+  # certificates (ca.crt) of BackendTLSPolicies and of Gateway client certificate
+  # validation (spec.tls.frontend). Restrict it to these names
   # (Role resourceNames), e.g. ["backend-ca"]. Empty: every ConfigMap in those
   # namespaces.
   configMapNames: []

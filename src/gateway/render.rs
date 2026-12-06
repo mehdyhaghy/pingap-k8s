@@ -17,9 +17,9 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 use k8s_openapi::jiff::Timestamp;
 
 use crate::gateway::model::{
-    CertificateEntry, ExternalUpstream, GeneratedServer, GeneratedStream, LocationEntry,
-    PluginEntry, REMARK_PREFIX, RouteKey, RouteKind, SecretKey, ServerInfo, StreamInfo,
-    StreamTargets, is_owned,
+    CertificateEntry, ClientAuth, ExternalUpstream, GeneratedServer, GeneratedStream,
+    LocationEntry, PluginEntry, REMARK_PREFIX, RouteKey, RouteKind, SecretKey, ServerInfo,
+    StoredClientAuth, StreamInfo, StreamTargets, is_owned,
 };
 use crate::gateway::names::REJECT_UPSTREAM;
 use crate::types::ServiceKey;
@@ -92,7 +92,8 @@ pub fn server_remark(port: u16, written: Timestamp) -> String {
 }
 
 /// `[servers.<name>]` of a generated server: `addr` on its port, `enabled_h2`, with TLS
-/// `global_certificates` and `strict_sni`, `locations` and the remark with `written`.
+/// `global_certificates`, `strict_sni` and the client certificate validation,
+/// `locations` and the remark with `written`.
 pub fn render_server(
     name: &str,
     server: &GeneratedServer,
@@ -108,6 +109,9 @@ pub fn render_server(
     if server.tls {
         entry.insert("global_certificates", toml_edit::value(true));
         entry.insert("strict_sni", toml_edit::value(true));
+        if let Some(auth) = &server.client_auth {
+            insert_client_auth(&mut entry, auth, written);
+        }
     }
     if !locations.is_empty() {
         entry.insert("locations", toml_edit::value(strings(locations)));
@@ -120,11 +124,22 @@ pub fn render_server(
 }
 
 /// Whether a stored generated server has the settings of `server`: everything
-/// [`render_server`] writes but `locations` and `remark`.
+/// [`render_server`] writes but `locations` and `remark` (and the time in
+/// `tls_client_ca`).
 pub fn same_server_settings(toml: &str, name: &str, server: &GeneratedServer) -> bool {
     let Ok(Some(mut stored)) = entry_table(toml, "servers", name) else {
         return false;
     };
+    let wanted = match (&server.client_auth, server.tls) {
+        (Some(auth), true) => StoredClientAuth::Owned {
+            auth: auth.clone(),
+            live: true,
+        },
+        _ => StoredClientAuth::None,
+    };
+    if client_auth_of(&stored).0 != wanted {
+        return false;
+    }
     let Ok(Some(mut rendered)) = entry_table(
         &render_server(name, server, &[], Timestamp::UNIX_EPOCH),
         "servers",
@@ -135,8 +150,109 @@ pub fn same_server_settings(toml: &str, name: &str, server: &GeneratedServer) ->
     for table in [&mut stored, &mut rendered] {
         table.remove("locations");
         table.remove("remark");
+        table.remove("tls_client_ca");
+        table.remove("tls_client_auth");
     }
     stored == rendered
+}
+
+/// Start of the `tls_client_ca` the provider writes: "# pingap-k8s client CA, written
+/// <RFC 3339 time>" on a line of its own, then the PEM bundle. Pingap reads the
+/// certificates of the PEM text and skips the line. It tells the provider's value from
+/// one set by hand, and when it was written (Pingap applies it when it starts).
+pub fn client_ca_mark(written: Timestamp) -> String {
+    format!("{CLIENT_CA_MARK}{}", written.strftime("%Y-%m-%dT%H:%M:%SZ"))
+}
+
+const CLIENT_CA_MARK: &str = "# pingap-k8s client CA, written ";
+
+fn insert_client_auth(table: &mut dyn TableLike, auth: &ClientAuth, written: Timestamp) {
+    table.insert(
+        "tls_client_ca",
+        toml_edit::value(format!("{}\n{}", client_ca_mark(written), auth.ca)),
+    );
+    table.insert(
+        "tls_client_auth",
+        toml_edit::value(if auth.optional { "optional" } else { "require" }),
+    );
+}
+
+/// The client certificate validation of a server table (`live` true), and when the
+/// provider wrote it.
+fn client_auth_of(table: &toml::Table) -> (StoredClientAuth, Option<Timestamp>) {
+    let Some(ca) = table
+        .get("tls_client_ca")
+        .and_then(toml::Value::as_str)
+        .filter(|ca| !ca.trim().is_empty())
+    else {
+        return (StoredClientAuth::None, None);
+    };
+    let Some((time, pem)) = ca
+        .strip_prefix(CLIENT_CA_MARK)
+        .and_then(|rest| rest.split_once('\n'))
+    else {
+        return (StoredClientAuth::ByHand, None);
+    };
+    let optional = table.get("tls_client_auth").and_then(toml::Value::as_str) == Some("optional");
+    (
+        StoredClientAuth::Owned {
+            auth: ClientAuth {
+                ca: pem.to_string(),
+                optional,
+            },
+            live: true,
+        },
+        time.trim().parse().ok(),
+    )
+}
+
+/// When the provider wrote the `tls_client_ca` of a stored server ([`client_ca_mark`]);
+/// `None` when it did not, or the mark has no readable time.
+pub fn client_auth_written_at(toml: &str, name: &str) -> Option<Timestamp> {
+    let table = entry_table(toml, "servers", name).ok()??;
+    client_auth_of(&table).1
+}
+
+/// The stored server `toml` with the provider's client certificate validation set to
+/// `wanted`: written (with the time `written`) when it differs from the stored one,
+/// removed when `wanted` is `None`. A `tls_client_ca` set by hand is kept as it is.
+/// `None` when nothing changes.
+pub fn replace_owned_client_auth(
+    toml: &str,
+    server: &str,
+    wanted: Option<&ClientAuth>,
+    written: Timestamp,
+) -> Result<Option<String>, RenderError> {
+    let missing = || RenderError::MissingTable {
+        category: "servers",
+        name: server.to_string(),
+    };
+    let stored = entry_table(toml, "servers", server)?.ok_or_else(missing)?;
+    let current = match client_auth_of(&stored).0 {
+        StoredClientAuth::ByHand => return Ok(None),
+        StoredClientAuth::None => None,
+        StoredClientAuth::Owned { auth, .. } => Some(auth),
+    };
+    if current.as_ref() == wanted {
+        return Ok(None);
+    }
+    let mut doc = toml
+        .parse::<DocumentMut>()
+        .map_err(|e| RenderError::Toml(e.to_string()))?;
+    let table: &mut dyn TableLike = doc
+        .get_mut("servers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|t| t.get_mut(server))
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(missing)?;
+    match wanted {
+        Some(auth) => insert_client_auth(table, auth, written),
+        None => {
+            table.remove("tls_client_ca");
+            table.remove("tls_client_auth");
+        }
+    }
+    Ok(Some(doc.to_string()))
 }
 
 /// When a stored generated server was written, from its remark ([`server_remark`]);
@@ -530,12 +646,14 @@ pub fn server_info(toml: &str, name: &str) -> Option<ServerInfo> {
             .and_then(toml::Value::as_bool)
             .unwrap_or(false)
     };
+    let client_auth = client_auth_of(&table).0;
     Some(ServerInfo {
         name: name.to_string(),
         ports,
         tls: flag("global_certificates"),
         h2: flag("enabled_h2"),
         live: true,
+        client_auth,
     })
 }
 
@@ -1558,6 +1676,7 @@ global_certificates = true
                 tls: true,
                 h2: false,
                 live: true,
+                client_auth: StoredClientAuth::None,
             })
         );
         let doc = "[servers.web]\naddr = \"0.0.0.0:8080,[::]:8080, 127.0.0.1:9000\"\n";
@@ -1804,6 +1923,83 @@ global_certificates = true
         assert_eq!(
             entry["addrs"].as_array().unwrap()[0].as_str(),
             Some("127.0.0.1:1")
+        );
+    }
+
+    fn mtls_server(optional: bool) -> GeneratedServer {
+        GeneratedServer {
+            port: 8443,
+            tls: true,
+            listen: "[::]".into(),
+            client_auth: Some(ClientAuth {
+                ca: crate::gateway::tls::tests::cert_pem().to_string(),
+                optional,
+            }),
+        }
+    }
+
+    #[test]
+    fn generated_server_with_client_auth() {
+        let written: Timestamp = "2026-12-05T10:00:00Z".parse().unwrap();
+        let rendered = render_server("k8s-https-8443", &mtls_server(false), &[], written);
+        let info = server_info(&rendered, "k8s-https-8443").unwrap();
+        assert_eq!(
+            info.client_auth,
+            StoredClientAuth::Owned {
+                auth: mtls_server(false).client_auth.unwrap(),
+                live: true,
+            }
+        );
+        assert_eq!(
+            client_auth_written_at(&rendered, "k8s-https-8443"),
+            Some(written)
+        );
+        assert!(
+            rendered.contains("tls_client_auth = \"require\""),
+            "{rendered}"
+        );
+        // The time in the CA does not count; the mode and the CA do.
+        assert!(same_server_settings(
+            &rendered,
+            "k8s-https-8443",
+            &mtls_server(false)
+        ));
+        assert!(!same_server_settings(
+            &rendered,
+            "k8s-https-8443",
+            &mtls_server(true)
+        ));
+        let mut plain = mtls_server(false);
+        plain.client_auth = None;
+        assert!(!same_server_settings(&rendered, "k8s-https-8443", &plain));
+        let optional = render_server("k8s-https-8443", &mtls_server(true), &[], written);
+        assert!(
+            optional.contains("tls_client_auth = \"optional\""),
+            "{optional}"
+        );
+    }
+
+    #[test]
+    fn client_ca_set_by_hand_is_by_hand() {
+        let doc = "[servers.web]\naddr = \"0.0.0.0:443\"\nglobal_certificates = true\n\
+                   tls_client_ca = \"/etc/ca.pem\"\n";
+        assert_eq!(
+            server_info(doc, "web").unwrap().client_auth,
+            StoredClientAuth::ByHand
+        );
+        let auth = mtls_server(false).client_auth.unwrap();
+        assert_eq!(
+            replace_owned_client_auth(doc, "web", Some(&auth), Timestamp::UNIX_EPOCH).unwrap(),
+            None
+        );
+        assert_eq!(
+            replace_owned_client_auth(doc, "web", None, Timestamp::UNIX_EPOCH).unwrap(),
+            None
+        );
+        let none = "[servers.web]\naddr = \"0.0.0.0:443\"\n";
+        assert_eq!(
+            server_info(none, "web").unwrap().client_auth,
+            StoredClientAuth::None
         );
     }
 }

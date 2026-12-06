@@ -64,7 +64,12 @@ const DEFAULT_PARENT_KIND: &str = "Gateway";
 
 /// The condition types this controller sets, per object: other types are kept.
 const CLASS_CONDITIONS: &[&str] = &["Accepted", "SupportedVersion"];
-const GATEWAY_CONDITIONS: &[&str] = &["Accepted", "Programmed", "ResolvedRefs"];
+const GATEWAY_CONDITIONS: &[&str] = &[
+    "Accepted",
+    "Programmed",
+    "ResolvedRefs",
+    "InsecureFrontendValidationMode",
+];
 const LISTENER_SET_CONDITIONS: &[&str] = &["Accepted", "Programmed"];
 const LISTENER_CONDITIONS: &[&str] = &["Accepted", "Conflicted", "ResolvedRefs", "Programmed"];
 
