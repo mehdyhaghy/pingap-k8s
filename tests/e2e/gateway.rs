@@ -4534,7 +4534,7 @@ async fn mtls_status(
         "-o",
         "/dev/null",
         "-w",
-        "%{http_code}",
+        "%{http_code} %{exitcode} %{errormsg}",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -4554,7 +4554,17 @@ async fn mtls_status(
         .kubectl
         .exec(&front.namespace, &front.pod, None, &cmd)
         .await?;
-    Ok(out.stdout.trim().parse().unwrap_or(0))
+    let (code, error) = out
+        .stdout
+        .trim()
+        .split_once(' ')
+        .unwrap_or((out.stdout.trim(), ""));
+    let code = code.parse().unwrap_or(0);
+    if code == 0 {
+        // Why there was no answer: curl's exit code and message, and the address.
+        println!("[mtls] {} -> curl {error}", front.resolve(host, port));
+    }
+    Ok(code)
 }
 
 /// Gateway `t44` has an HTTPS listener on [`GENERATED_PORT`] (a generated server) and

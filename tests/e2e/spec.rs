@@ -42,6 +42,9 @@ const PRESTOP: Duration = Duration::from_secs(10);
 /// A rollout of 3 echo pods takes about 40 s (preStop 10 s per pod).
 const ROLLOUT: Duration = Duration::from_secs(240);
 const CONVERGE: Duration = Duration::from_secs(30);
+/// Test 18: how long after a Service recreate Pingap may answer 503: the debounce, the
+/// first health check timing out (3 s) and the next check (every 10 s), with margin.
+const RECREATE_WINDOW: Duration = Duration::from_secs(20);
 /// The default debounce_max (tests/e2e/values.yaml keeps the chart default).
 const DEBOUNCE_MAX: f64 = 2.0;
 /// E2E tests 1 and 2.
@@ -2909,7 +2912,11 @@ async fn recreate_service(env: &Env) -> anyhow::Result<(String, String)> {
 /// stored entry, so the controller creates it, with the Service's ClusterIP. Then Service
 /// `echo-svc` is deleted and created again with a new ClusterIP: the controller writes
 /// the new one within the debounce, and requests keep working (the old ClusterIP is kept
-/// while the Service is missing, never an empty list).
+/// while the Service is missing, never an empty list), but for one short window: Pingap
+/// health-checks the new ClusterIP before it switches to it, and that first check
+/// decides alone. When kube-proxy has not programmed the new ClusterIP yet, the check
+/// times out and Pingap answers 503 until its next check passes. So only 503s are
+/// allowed, and only within [`RECREATE_WINDOW`] of the recreate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_18_service_target_recreated() {
     const T: &str = "e2e_18";
@@ -2990,10 +2997,18 @@ async fn e2e_18_service_target_recreated() {
         );
     }
     assert!(hits.len() > 300, "too few requests: {}", hits.len());
+    let unexpected: Vec<_> = failed
+        .iter()
+        .filter(|h| {
+            h.status != 503
+                || h.at < recreated
+                || track::secs_between(h.at, recreated) > RECREATE_WINDOW.as_secs_f64()
+        })
+        .collect();
     assert!(
-        failed.is_empty(),
-        "requests failed after the recreate: {:?}",
-        &failed[..failed.len().min(5)]
+        unexpected.is_empty(),
+        "requests failed other than a 503 within {RECREATE_WINDOW:?} of the recreate: {:?}",
+        &unexpected[..unexpected.len().min(5)]
     );
 }
 

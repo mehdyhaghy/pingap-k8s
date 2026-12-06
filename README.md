@@ -428,7 +428,10 @@ target = "service"
   `trafficDistribution` and `internalTrafficPolicy: Local` (a `TrafficPolicyIgnored` warning);
   use `service` for kube-proxy to apply them.
 - `service` writes the ClusterIP, not the DNS name, so a recreated Service is followed within the
-  debounce instead of Pingap's DNS TTL (30 s with the default CoreDNS config).
+  debounce instead of Pingap's DNS TTL (30 s with the default CoreDNS config). Pingap checks a
+  new address before it uses it, and that first check decides alone: if kube-proxy has not set
+  up the new ClusterIP yet, Pingap answers 503 until its next health check passes (a few
+  seconds; up to the check interval).
 - A headless Service gets its DNS name; keep that upstream's `discovery` empty so Pingap resolves
   it (upstreams the controller creates for a name get `update_frequency = "5s"`).
 - Pingap forwards the client's `Host` header. If a layer behind the Service routes by Service

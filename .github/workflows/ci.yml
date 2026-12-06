@@ -374,7 +374,7 @@ jobs:
           export KUBECONFIG=target/e2e/kubeconfig
           kubectl get pods -A -o wide || true
           kubectl get events -A --sort-by=.lastTimestamp | tail -50 || true
-          kubectl -n pingap-k8s logs -l app.kubernetes.io/instance=pingap-k8s --all-containers --prefix --tail=200 || true
+          kubectl -n pingap-k8s logs -l app.kubernetes.io/instance=pingap-k8s --all-containers --prefix --tail=3000 || true
 
       - name: teardown
         if: always()

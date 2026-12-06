@@ -7,6 +7,11 @@
   `gh workflow run ci -f rustls-gate=true` runs it by hand.
 - e2e test 44 also covers `AllowInsecureFallback` (`tls_client_auth = "optional"`) and a client
   certificate of another CA.
+- e2e test 18 allows 503s for a short window after a Service recreate (`target = "service"`):
+  Pingap's first health check of the new ClusterIP can run before kube-proxy has set it up.
+  The README now says so. Reproduced with kube-proxy `minSyncPeriod: 5s`.
+- e2e test 44 prints curl's error when a request gets no answer, and the CI diagnostics keep
+  3000 log lines per container (200 before).
 - `scripts/conformance.sh`: `CONF_PINGAP_TAG` runs the suite against another Pingap image tag,
   e.g. `0.17.0-rustls-full`.
 
