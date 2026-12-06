@@ -444,10 +444,13 @@ the namespaces of backends, certificate Secrets and CA ConfigMaps in `gateway.na
 logs a warning, keeps syncing the configured upstreams, and starts the provider when the CRDs
 appear.
 
-Conformance (v1.7.0): GATEWAY-HTTP core 40/40 and extended 46/46; GATEWAY-GRPC core 17/17 and extended 9/9 (Standard channel, no failures).
+Conformance (v1.7.0, Standard channel, no failures): GATEWAY-HTTP core 40/40 and extended 48/48;
+GATEWAY-GRPC core 17/17 and extended 9/9; GATEWAY-TCP core 20/20 and extended 8/8; GATEWAY-TLS
+core 20/20 and extended 12/12, with `TLSRouteHostnameIntersection` and
+`BackendTLSPolicyTLSRouteTerminate` skipped (see [TLSRoute and TCPRoute](#tlsroute-and-tcproute)).
 
 `scripts/conformance.sh` runs the official suite on a kind cluster of its own (profiles from
-`CONF_PROFILES`, default `GATEWAY-HTTP,GATEWAY-GRPC`) and writes the report to
+`CONF_PROFILES`, default `GATEWAY-HTTP,GATEWAY-GRPC`; add `GATEWAY-TLS,GATEWAY-TCP` for the L4 routes) and writes the report to
 `target/conformance/report.yaml`.
 
 ### How resources map
