@@ -508,6 +508,12 @@ session_persistence = true
 l4_routes = true
 streams = {{ include "pingap-k8s.tomlValue" (.Values.gateway.streams | default (list)) }}
 {{- end }}
+{{- if .Values.gateway.clientAuthHotReload }}
+client_auth_hot_reload = true
+{{- end }}
+{{- if .Values.gateway.clientAuthPerCertificate }}
+client_auth_per_certificate = true
+{{- end }}
 {{- with .Values.gateway.serverPorts }}
 server_ports = [{{ range $i, $p := . }}{{ if $i }}, {{ end }}"{{ int $p.port }}:{{ int $p.targetPort }}"{{ end }}]
 {{- end }}

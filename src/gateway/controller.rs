@@ -107,6 +107,8 @@ impl ControllerSettings {
                 l4_routes: gateway.l4_routes,
                 streams: gateway.streams.clone(),
                 server_ports: gateway.server_ports.clone(),
+                client_auth_hot_reload: gateway.client_auth_hot_reload,
+                client_auth_per_certificate: gateway.client_auth_per_certificate,
             },
         })
     }
@@ -128,6 +130,8 @@ impl PartialEq for ControllerSettings {
             && a.l4_routes == b.l4_routes
             && a.streams == b.streams
             && a.server_ports == b.server_ports
+            && a.client_auth_hot_reload == b.client_auth_hot_reload
+            && a.client_auth_per_certificate == b.client_auth_per_certificate
     }
 }
 
@@ -556,7 +560,7 @@ where
                 .context("reading the Pingap entries")?;
             let plugins = plugin_names(&stored);
             let pods = self.parts.gateways.pingap_pods();
-            let servers = server_infos(&stored, &pods);
+            let servers = server_infos(&stored, &pods, settings.translate.client_auth_hot_reload);
             let streams = stream_infos(&stored, &pods);
             let services: BTreeMap<ServiceKey, Arc<Service>> = referenced
                 .services
@@ -826,8 +830,13 @@ fn plugin_names(stored: &Stored) -> BTreeSet<String> {
 
 /// The stored servers a listener can be mapped onto. A generated one is live once
 /// every Ready Pingap pod started after it was written (see [`pods_started_after`]); the
-/// client certificate validation the provider wrote into a server is live the same way.
-fn server_infos(stored: &Stored, pingap_pods: &[Arc<Pod>]) -> Vec<ServerInfo> {
+/// client certificate validation the provider wrote into a server is live the same way,
+/// or at once when Pingap applies it without a restart (`client_auth_hot_reload`).
+fn server_infos(
+    stored: &Stored,
+    pingap_pods: &[Arc<Pod>],
+    client_auth_hot_reload: bool,
+) -> Vec<ServerInfo> {
     stored
         .servers
         .iter()
@@ -843,10 +852,11 @@ fn server_infos(stored: &Stored, pingap_pods: &[Arc<Pod>]) -> Vec<ServerInfo> {
                         info.live = render::server_written_at(&entry.value, name)
                             .is_none_or(|written| pods_started_after(pingap_pods, written));
                     }
-                    // Pingap reads the TLS settings of a server when it starts.
+                    // Pingap 0.17.0 reads the TLS settings of a server when it starts.
                     if let StoredClientAuth::Owned { live, .. } = &mut info.client_auth {
-                        *live = render::client_auth_written_at(&entry.value, name)
-                            .is_none_or(|written| pods_started_after(pingap_pods, written));
+                        *live = client_auth_hot_reload
+                            || render::client_auth_written_at(&entry.value, name)
+                                .is_none_or(|written| pods_started_after(pingap_pods, written));
                     }
                 }
             }
@@ -1255,6 +1265,8 @@ mod tests {
                 l4_routes: false,
                 streams: vec![],
                 server_ports: Default::default(),
+                client_auth_hot_reload: false,
+                client_auth_per_certificate: false,
             },
         }
     }
@@ -1696,7 +1708,7 @@ mod tests {
             )),
         );
         let live = |pods: &[Arc<Pod>]| -> Vec<(String, bool)> {
-            server_infos(&stored, pods)
+            server_infos(&stored, pods, false)
                 .into_iter()
                 .map(|s| (s.name, s.live))
                 .collect()
@@ -1721,7 +1733,11 @@ mod tests {
             .unwrap();
         let mut with_https = Stored::default();
         with_https.servers.insert("https".into(), entry(https));
-        let auth_live = |pods: &[Arc<Pod>]| server_infos(&with_https, pods)[0].client_auth.clone();
+        let auth_live = |pods: &[Arc<Pod>]| {
+            server_infos(&with_https, pods, false)[0]
+                .client_auth
+                .clone()
+        };
         assert_eq!(
             auth_live(&[pingap_pod(true, &[before])]),
             StoredClientAuth::Owned {
@@ -1731,6 +1747,14 @@ mod tests {
         );
         assert_eq!(
             auth_live(&[pingap_pod(true, &[after])]),
+            StoredClientAuth::Owned {
+                auth: auth.clone(),
+                live: true
+            }
+        );
+        // A Pingap that applies it without a restart: live at once.
+        assert_eq!(
+            server_infos(&with_https, &[pingap_pod(true, &[before])], true)[0].client_auth,
             StoredClientAuth::Owned { auth, live: true }
         );
 

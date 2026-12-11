@@ -4546,6 +4546,18 @@ async fn mtls_status(
     host: &str,
     cert: Option<&str>,
 ) -> anyhow::Result<u16> {
+    mtls_status_as(front, port, host, None, cert).await
+}
+
+/// [`mtls_status`] with another `Host` header than the SNI (`host`) when `host_header`
+/// is set.
+async fn mtls_status_as(
+    front: &Front,
+    port: u16,
+    host: &str,
+    host_header: Option<&str>,
+    cert: Option<&str>,
+) -> anyhow::Result<u16> {
     let mut cmd: Vec<String> = [
         "curl",
         "-s",
@@ -4567,6 +4579,9 @@ async fn mtls_status(
             "--key".into(),
             format!("{cert}.key"),
         ]);
+    }
+    if let Some(host_header) = host_header {
+        cmd.extend(["-H".into(), format!("Host: {host_header}")]);
     }
     cmd.push("--resolve".into());
     cmd.push(front.resolve(host, port));
@@ -4751,19 +4766,24 @@ async fn e2e_44_frontend_client_certificate_validation() {
         )
         .await
         .unwrap();
-        k8s::rollout_restart(&env.client, &env.namespace, &env.pingap_deployment)
+        // A Pingap that applies it without a restart (client_auth_hot_reload): none.
+        let front = if env.client_auth_next {
+            front
+        } else {
+            k8s::rollout_restart(&env.client, &env.namespace, &env.pingap_deployment)
+                .await
+                .unwrap();
+            k8s::wait_deployment_rolled_out(
+                &env.client,
+                &env.namespace,
+                &env.pingap_deployment,
+                Duration::from_secs(300),
+            )
             .await
             .unwrap();
-        k8s::wait_deployment_rolled_out(
-            &env.client,
-            &env.namespace,
-            &env.pingap_deployment,
-            Duration::from_secs(300),
-        )
-        .await
-        .unwrap();
-        // The restart replaced the Pingap pod: its new IP.
-        let front = Front::new(&env).await.unwrap();
+            // The restart replaced the Pingap pod: its new IP.
+            Front::new(&env).await.unwrap()
+        };
         // The status may still show the earlier Programmed: the traffic tells.
         wait_for(
             "client without a certificate gets 200",
@@ -4813,6 +4833,242 @@ async fn e2e_44_frontend_client_certificate_validation() {
     })
     .await
     .unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// 45: client certificate validation per certificate (client_auth_per_certificate)
+// ---------------------------------------------------------------------------------------
+
+/// Needs `E2E_CLIENT_AUTH_NEXT=1` (a Pingap release after 0.17.0 built with OpenSSL);
+/// skips otherwise. Gateways `t45a` (`t45a.example.com`, no validation) and `t45b`
+/// (`t45b.example.com`, the test CA) share the generated server on [`GENERATED_PORT`]:
+/// both are accepted, the server gets no `tls_client_ca` and the certificate of
+/// `t45b.example.com` gets the CA. `t45a` lets a client without a certificate in, `t45b`
+/// refuses it in the TLS handshake and lets a certificate of the CA in, and a request
+/// with the SNI of `t45a` and the `Host` of `t45b` gets 421. Then `t45b` drops its
+/// validation: without a Pingap restart, a client without a certificate gets 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_45_client_certificate_validation_per_certificate() {
+    const T: &str = "e2e_45";
+    let Some(env) = Env::setup("e2e_45_client_certificate_validation_per_certificate").await else {
+        return;
+    };
+    if !env.client_auth_next {
+        println!("skip {T}: needs E2E_CLIENT_AUTH_NEXT=1 and a Pingap release after 0.17.0");
+        return;
+    }
+    let ns = env.app_namespace.clone();
+    let (host_a, host_b) = ("t45a.example.com", "t45b.example.com");
+    let server = format!("k8s-https-{GENERATED_PORT}");
+    let server_key = format!("{}/servers/{server}.toml", env.etcd.prefix());
+    let certs_prefix = format!("{}/certificates/", env.etcd.prefix());
+    let objs = [
+        obj("secret", &ns, "t45a-tls"),
+        obj("secret", &ns, "t45b-tls"),
+        obj("configmap", &ns, "t45-ca"),
+        obj(GATEWAYS, &ns, "t45a"),
+        obj(GATEWAYS, &ns, "t45b"),
+        obj(ROUTES, &ns, "t45a"),
+        obj(ROUTES, &ns, "t45b"),
+    ];
+    ready(&env).await;
+    with_objects(&env, &objs, async {
+        let (ca, cert, client_key) = client_certs("t45-client");
+        apply_tls_secret(&env, &ns, "t45a-tls", host_a)
+            .await
+            .unwrap();
+        apply_tls_secret(&env, &ns, "t45b-tls", host_b)
+            .await
+            .unwrap();
+        let https = |host: &str, secret: &str| {
+            json!({
+                "name": "https", "port": GENERATED_PORT, "protocol": "HTTPS", "hostname": host,
+                "tls": { "mode": "Terminate", "certificateRefs": [{ "name": secret }] },
+            })
+        };
+        let gw_a = gateway(&ns, "t45a", vec![https(host_a, "t45a-tls")]);
+        let mut gw_b = gateway(&ns, "t45b", vec![https(host_b, "t45b-tls")]);
+        gw_b["spec"]["tls"] = json!({ "frontend": { "default": { "validation": {
+            "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "t45-ca" }],
+        }}}});
+        let rules = json!([{ "backendRefs": [backend("echo", None)] }]);
+        apply(
+            &env,
+            &list(vec![
+                json!({
+                    "apiVersion": "v1", "kind": "ConfigMap",
+                    "metadata": { "name": "t45-ca", "namespace": ns },
+                    "data": { "ca.crt": ca },
+                }),
+                gw_a,
+                gw_b.clone(),
+                route(
+                    &ns,
+                    "t45a",
+                    json!([{ "name": "t45a" }]),
+                    &[host_a],
+                    rules.clone(),
+                ),
+                route(
+                    &ns,
+                    "t45b",
+                    json!([{ "name": "t45b" }]),
+                    &[host_b],
+                    rules.clone(),
+                ),
+            ]),
+        )
+        .await
+        .unwrap();
+        for gw in ["t45a", "t45b"] {
+            let g = wait_gateway(&env, &ns, gw, "listener https accepted", |g| {
+                listener_cond_is(g, "https", "Accepted", "True", "Accepted")
+            })
+            .await;
+            println!(
+                "[{T}] {gw}: {}",
+                show(&listener(&g, "https").unwrap()["conditions"])
+            );
+        }
+        // The certificate of t45b carries the CA; the server none.
+        let stored = wait_for(
+            "certificate of t45b with the client CA stored",
+            STATUS_WAIT,
+            POLL,
+            || async {
+                let entries = env.etcd.get_prefix(&certs_prefix).await?;
+                entries
+                    .into_iter()
+                    .find(|kv| kv.value.contains(host_b) && kv.value.contains("tls_client_ca"))
+                    .map(|kv| Some(kv.value))
+                    .ok_or_else(|| anyhow::anyhow!("no certificate of {host_b} with tls_client_ca"))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(stored.contains("tls_client_auth = \"require\""), "{stored}");
+        let server_toml = wait_for("generated server stored", STATUS_WAIT, POLL, || async {
+            match env.etcd.get(&server_key).await? {
+                Some(kv) if kv.value.contains("locations") => Ok(Some(kv.value)),
+                other => anyhow::bail!("{server_key}: {other:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!server_toml.contains("tls_client_ca"), "{server_toml}");
+
+        // Pingap binds the generated server when it starts.
+        k8s::rollout_restart(&env.client, &env.namespace, &env.pingap_deployment)
+            .await
+            .unwrap();
+        k8s::wait_deployment_rolled_out(
+            &env.client,
+            &env.namespace,
+            &env.pingap_deployment,
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+        for gw in ["t45a", "t45b"] {
+            wait_obj_for(
+                &env,
+                "listener https programmed",
+                Duration::from_secs(180),
+                GATEWAYS,
+                Some(&ns),
+                gw,
+                |g| listener_cond_is(g, "https", "Programmed", "True", "Programmed"),
+            )
+            .await
+            .unwrap();
+        }
+
+        let front = Front::new(&env).await.unwrap();
+        for (file, pem) in [
+            ("/tmp/e2e-t45.crt", &cert),
+            ("/tmp/e2e-t45.key", &client_key),
+        ] {
+            front.put_file(file, pem).await.unwrap();
+        }
+        let cert_file = Some("/tmp/e2e-t45");
+        wait_status(
+            &front,
+            "t45a without a certificate",
+            host_a,
+            None,
+            None,
+            200,
+        )
+        .await;
+        wait_status(
+            &front,
+            "t45b with a certificate",
+            host_b,
+            None,
+            cert_file,
+            200,
+        )
+        .await;
+        let without = mtls_status(&front, GENERATED_PORT, host_b, None)
+            .await
+            .unwrap();
+        println!("[{T}] t45b without a certificate: {without}");
+        assert_eq!(
+            without, 0,
+            "t45b must refuse a client without a certificate"
+        );
+        let misdirected = mtls_status_as(&front, GENERATED_PORT, host_a, Some(host_b), None)
+            .await
+            .unwrap();
+        println!("[{T}] SNI {host_a}, Host {host_b}: {misdirected}");
+        assert_eq!(
+            misdirected, 421,
+            "the Host of another validation than the SNI"
+        );
+
+        // Validation off for t45b: Pingap applies it without a restart.
+        gw_b["spec"].as_object_mut().unwrap().remove("tls");
+        apply(&env, &gw_b).await.unwrap();
+        wait_status(
+            &front,
+            "t45b without validation, no restart",
+            host_b,
+            None,
+            None,
+            200,
+        )
+        .await;
+    })
+    .await;
+
+    wait_for("generated server deleted", STATUS_WAIT, POLL, || async {
+        match env.etcd.get(&server_key).await? {
+            None => Ok(Some(())),
+            Some(kv) => anyhow::bail!("{server_key} still stored: {}", kv.value),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Polls [`mtls_status_as`] on [`GENERATED_PORT`] until it is `want`.
+async fn wait_status(
+    front: &Front,
+    what: &str,
+    sni: &str,
+    host_header: Option<&str>,
+    cert: Option<&str>,
+    want: u16,
+) {
+    wait_for(what, TRAFFIC_WAIT, POLL, || async {
+        match mtls_status_as(front, GENERATED_PORT, sni, host_header, cert).await? {
+            s if s == want => Ok(Some(())),
+            s => anyhow::bail!("status {s}"),
+        }
+    })
+    .await
+    .unwrap();
+    println!("[{what}] {want}");
 }
 
 #[cfg(test)]

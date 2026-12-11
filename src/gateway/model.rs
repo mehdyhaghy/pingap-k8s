@@ -245,6 +245,13 @@ pub struct TranslateOptions {
     /// Listener port -> server port for the HTTP and HTTPS listeners of the shared
     /// group (`[gateway] server_ports`).
     pub server_ports: BTreeMap<u16, u16>,
+    /// Pingap applies a server's `tls_client_*` without a restart (`[gateway]
+    /// client_auth_hot_reload`): the validation the provider writes is live at once.
+    pub client_auth_hot_reload: bool,
+    /// An HTTPS listener whose client certificate validation differs from the one of a
+    /// server it shares may set it on the certificates of its hostname instead
+    /// (`[gateway] client_auth_per_certificate`, Pingap's OpenSSL build).
+    pub client_auth_per_certificate: bool,
 }
 
 /// A consistent snapshot to translate. Lists are in no particular order; the
@@ -381,6 +388,11 @@ pub struct CertificateEntry {
     pub is_default: bool,
     pub tls_cert: String,
     pub tls_key: String,
+    /// The client certificate validation of the handshakes whose SNI it is served for,
+    /// in place of the server's (`[gateway] client_auth_per_certificate`, Pingap's
+    /// `tls_client_ca` and `tls_client_auth` of `[certificates.*]`). `None`: the
+    /// server's.
+    pub client_auth: Option<ClientAuth>,
 }
 
 /// The desired status of every object the controller handles. Conditions carry the

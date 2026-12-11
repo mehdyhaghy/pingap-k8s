@@ -40,9 +40,15 @@
 //! Gateway order (oldest Gateway first, its own listeners before its ListenerSets) sets
 //! it, a listener that asks for another one is not accepted
 //! ([`REASON_CLIENT_VALIDATION_CONFLICT`]), nor one that asks for validation on a server
-//! whose `tls_client_ca` was set by hand. Pingap applies a server's TLS settings when it
-//! starts: until every Ready Pingap pod started after the provider wrote them, the HTTPS
-//! listeners on that server are `Programmed: False` (`Pending`).
+//! whose `tls_client_ca` was set by hand. With `client_auth_per_certificate`, a listener
+//! that does not get its validation on a server sets it on the certificates of its
+//! hostname instead (Pingap's `[certificates.*]` `tls_client_ca` and `tls_client_auth`,
+//! applied by SNI on every port), when no listener with another validation has an
+//! overlapping hostname ([`can_set_on_certificates`]); one that gets it sets it on its
+//! certificates as well. Pingap 0.17.0 applies a server's TLS settings when it starts:
+//! until every Ready Pingap pod started after the provider wrote them, the HTTPS
+//! listeners on that server are `Programmed: False` (`Pending`), unless
+//! `client_auth_hot_reload`.
 //!
 //! **ListenerSets.** A ListenerSet whose parent Gateway allows it (`allowedListeners`,
 //! none by default) adds its listeners to that Gateway's servers: the Gateway's own
@@ -734,7 +740,11 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
     }
     // Client certificate validation is set per Pingap server, over all listeners at
     // once: a newer listener that asks for none can take a server from an older one.
-    let claims = claim_client_auth(input.servers, &mut listeners);
+    let claims = claim_client_auth(
+        input.servers,
+        &mut listeners,
+        input.options.client_auth_per_certificate,
+    );
     for (si, state) in set_states.iter_mut().enumerate() {
         if let SetState::Evaluated { indices, valid } = state {
             let before = *valid;
@@ -1068,6 +1078,15 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
         .keys()
         .filter_map(|(_, h)| h.as_deref())
         .collect();
+    // Hostname -> the client certificate validation its certificates set in place of
+    // the server's. Every listener with an overlapping hostname asks for the same one
+    // ([`claim_client_auth`]), so every certificate of the hostname gets it. (A listener
+    // that asks for none always wins its servers, so it never needs this.)
+    let cert_auth: BTreeMap<&str, &ClientAuth> = listeners
+        .iter()
+        .filter(|l| l.cert_auth && claims_client_auth(l))
+        .filter_map(|l| Some((l.hostname.as_deref()?, l.client_auth.as_ref()?)))
+        .collect();
     for ((secret, host), (tls_cert, tls_key)) in &cert_hosts {
         let (domains, is_default) = match host {
             Some(host) => (vec![host.clone()], false),
@@ -1087,6 +1106,10 @@ fn translate_on(input: &TranslateInput<'_>) -> Desired {
                 is_default,
                 tls_cert: tls_cert.clone(),
                 tls_key: tls_key.clone(),
+                client_auth: host
+                    .as_deref()
+                    .and_then(|h| cert_auth.get(h))
+                    .map(|auth| (*auth).clone()),
             },
         );
     }
@@ -2185,6 +2208,9 @@ struct Listener<'a> {
     /// Servers of `servers` whose client certificate validation Pingap does not apply
     /// yet (it reads it when it starts).
     pending_auth: Vec<String>,
+    /// Its client certificate validation is set on the certificates of its hostname
+    /// (`client_auth_per_certificate`), instead of on its servers or as well.
+    cert_auth: bool,
     attached: BTreeSet<(RouteKind, RouteKey)>,
     /// The accepted routes attached so far (oldest first) and their hosts here.
     served: Vec<(RouteKind, RouteKey, Vec<Option<String>>)>,
@@ -2259,6 +2285,7 @@ fn evaluate_listener<'a>(
         pending: Vec::new(),
         client_auth: None,
         pending_auth: Vec::new(),
+        cert_auth: false,
         attached: BTreeSet::new(),
         served: Vec::new(),
     };
@@ -2750,6 +2777,60 @@ fn listener_label(l: &Listener<'_>) -> String {
     }
 }
 
+/// Whether two listener hostnames (`None`: any host) can match one name.
+fn hostnames_overlap(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => hostname_claims(a, b) || hostname_claims(b, a),
+        _ => true,
+    }
+}
+
+/// The client certificate validation a listener that serves the stored certificates
+/// asks for: an accepted HTTPS listener its own, a TLS listener in `Terminate` mode
+/// none (the provider never sets one on a stream). `None` for any other listener.
+fn certificate_client_auth<'l>(l: &'l Listener<'_>) -> Option<Option<&'l ClientAuth>> {
+    if claims_client_auth(l) {
+        return Some(l.client_auth.as_ref());
+    }
+    let terminates = l.active
+        && l.tls
+        && l.l4 == Some(L4Mode::Terminate)
+        && l.accepted.is_ok()
+        && l.conflicted.is_none();
+    terminates.then_some(None)
+}
+
+/// Whether listener `i` may set its client certificate validation on the certificates
+/// of its hostname. Pingap's certificate store is one for all servers and streams, so
+/// the validation applies to every handshake whose SNI the hostname matches, on any
+/// port: every other listener whose hostname overlaps it must ask for the same one. A
+/// listener without hostname overlaps every other one and never may.
+fn can_set_on_certificates(listeners: &[Listener<'_>], i: usize) -> Result<(), String> {
+    let l = &listeners[i];
+    let Some(host) = l.hostname.as_deref() else {
+        return Err("it has no hostname".into());
+    };
+    let wanted = l.client_auth.as_ref();
+    for (j, other) in listeners.iter().enumerate() {
+        if j == i || !hostnames_overlap(Some(host), other.hostname.as_deref()) {
+            continue;
+        }
+        if let Some(theirs) = certificate_client_auth(other)
+            && theirs != wanted
+        {
+            return Err(format!(
+                "listener {} has an overlapping hostname and asks for {}",
+                listener_label(other),
+                match theirs {
+                    None => "no client certificate validation",
+                    Some(_) => "another client certificate validation",
+                }
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Sets the client certificate validation of each Pingap server from the accepted
 /// HTTPS listeners on it, which are in precedence order (oldest Gateway first, its own
 /// listeners before its ListenerSets'):
@@ -2760,11 +2841,18 @@ fn listener_label(l: &Listener<'_>) -> String {
 ///   validation on for one Gateway never takes a shared server away from the others;
 /// - otherwise the oldest listener's validation wins.
 ///
-/// A listener that does not get what it asks for on one of its servers is not accepted
+/// A listener that does not get what it asks for on one of its servers sets it on the
+/// certificates of its hostname instead (`per_certificate`, see
+/// [`can_set_on_certificates`]), and then claims no server; one that gets it sets it on
+/// both when it may. Otherwise it is not accepted
 /// (`ClientCertificateValidationConflict`): its routes do not attach, so nothing is
-/// served without the validation it asks for. Repeated until no listener drops out, as
+/// served without the validation it asks for. Repeated until no listener changes, as
 /// one that drops out no longer claims its other servers.
-fn claim_client_auth(servers: &[ServerInfo], listeners: &mut [Listener<'_>]) -> ServerClaims {
+fn claim_client_auth(
+    servers: &[ServerInfo],
+    listeners: &mut [Listener<'_>],
+    per_certificate: bool,
+) -> ServerClaims {
     for l in listeners.iter_mut() {
         if !claims_client_auth(l) || l.client_auth.is_none() {
             continue;
@@ -2784,12 +2872,12 @@ fn claim_client_auth(servers: &[ServerInfo], listeners: &mut [Listener<'_>]) -> 
             ));
         }
     }
-    loop {
+    let claims = loop {
         let mut claims = ServerClaims::new();
         // No validation first: it wins every server it is asked for on.
         for wants_none in [true, false] {
             for l in listeners.iter() {
-                if !claims_client_auth(l) || l.client_auth.is_none() != wants_none {
+                if !claims_client_auth(l) || l.cert_auth || l.client_auth.is_none() != wants_none {
                     continue;
                 }
                 for name in &l.servers {
@@ -2799,9 +2887,10 @@ fn claim_client_auth(servers: &[ServerInfo], listeners: &mut [Listener<'_>]) -> 
                 }
             }
         }
-        let mut dropped = false;
-        for l in listeners.iter_mut() {
-            if !claims_client_auth(l) {
+        let mut changed = false;
+        for i in 0..listeners.len() {
+            let l = &listeners[i];
+            if !claims_client_auth(l) || l.cert_auth {
                 continue;
             }
             let lost = l.servers.iter().find_map(|name| {
@@ -2810,26 +2899,57 @@ fn claim_client_auth(servers: &[ServerInfo], listeners: &mut [Listener<'_>]) -> 
                     .filter(|(claimed, _)| *claimed != l.client_auth)
                     .map(|(claimed, by)| (name, claimed, by))
             });
-            if let Some((name, claimed, by)) = lost {
-                l.accepted = Err((
-                    REASON_CLIENT_VALIDATION_CONFLICT,
-                    format!(
-                        "Pingap server {name} is shared with listener {by}, which asks for {}; \
-                         client certificate validation is set per Pingap server: put this \
-                         Gateway in a server group of its own",
-                        match claimed {
-                            None => "no client certificate validation",
-                            Some(_) => "another client certificate validation",
-                        }
-                    ),
-                ));
-                dropped = true;
+            let Some((name, claimed, by)) = lost else {
+                continue;
+            };
+            let mut message = format!(
+                "Pingap server {name} is shared with listener {by}, which asks for {}; \
+                 client certificate validation is set per Pingap server",
+                match claimed {
+                    None => "no client certificate validation",
+                    Some(_) => "another client certificate validation",
+                }
+            );
+            let on_certificates = if per_certificate {
+                can_set_on_certificates(listeners, i)
+            } else {
+                Err(String::new())
+            };
+            changed = true;
+            match on_certificates {
+                Ok(()) => listeners[i].cert_auth = true,
+                Err(why) => {
+                    if per_certificate {
+                        message.push_str(&format!(
+                            ", and it can not be set on the certificates of this listener: {why}"
+                        ));
+                    }
+                    message.push_str(": put this Gateway in a server group of its own");
+                    listeners[i].accepted = Err((REASON_CLIENT_VALIDATION_CONFLICT, message));
+                }
             }
         }
-        if !dropped {
-            return claims;
+        if !changed {
+            break claims;
+        }
+    };
+    // A listener that got its validation on its servers sets it on its certificates as
+    // well when it may, so it does not move between the two as other listeners come and
+    // go: the writer puts certificates before servers, and removing one before the
+    // other is applied would leave its hostname without validation for a moment.
+    if per_certificate {
+        for i in 0..listeners.len() {
+            let l = &listeners[i];
+            if claims_client_auth(l)
+                && !l.cert_auth
+                && l.client_auth.is_some()
+                && can_set_on_certificates(listeners, i).is_ok()
+            {
+                listeners[i].cert_auth = true;
+            }
         }
     }
+    claims
 }
 
 /// The servers of each accepted HTTPS listener whose stored client certificate
@@ -2841,6 +2961,11 @@ fn mark_pending_client_auth(
 ) {
     for l in listeners.iter_mut() {
         if !(l.tls && l.l4.is_none() && l.accepted.is_ok() && l.conflicted.is_none()) {
+            continue;
+        }
+        // Pingap applies a certificate's validation without a restart.
+        if l.cert_auth {
+            l.pending_auth.clear();
             continue;
         }
         let pending: Vec<String> = l
@@ -5035,6 +5160,8 @@ mod tests {
             l4_routes: false,
             streams: Vec::new(),
             server_ports: BTreeMap::new(),
+            client_auth_hot_reload: false,
+            client_auth_per_certificate: false,
         }
     }
 
@@ -11085,6 +11212,244 @@ mod tests {
             listener_cond(&d, "young", "https", "Accepted"),
             tf("True", "Accepted")
         );
+    }
+
+    /// Gateway `name` with an HTTPS listener `https` on 443 for `host`, with `frontend`
+    /// (none when null), and the Secret `tls`.
+    fn host_mtls_gateway(name: &str, age: i64, host: &str, frontend: Value) -> Gateway {
+        let g = gateway(
+            "ns",
+            name,
+            age,
+            json!([https_listener("https", Some(host), "tls")]),
+        );
+        if frontend.is_null() {
+            g
+        } else {
+            with_frontend(g, frontend)
+        }
+    }
+
+    #[test]
+    fn per_certificate_validation_lets_gateways_with_other_hostnames_share_a_server() {
+        let mut w = World::new();
+        w.options.client_auth_per_certificate = true;
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let other = other_ca();
+        w.ca_map("ns", "other", &other);
+        let with_ca = |name: &str| json!({"default": validation(json!([ca_ref(name)]))});
+        let secret = SecretKey::new("ns", "tls");
+        let cert_auth = |d: &Desired, host: &str| {
+            d.certificates[&names::certificate_name(&secret, Some(host))]
+                .client_auth
+                .clone()
+        };
+
+        // The older Gateway asks for none and keeps the server; the newer one's
+        // validation goes onto the certificate of its hostname.
+        let d = w
+            .clone_world()
+            .gw(host_mtls_gateway("old", 0, "a.example.com", Value::Null))
+            .gw(host_mtls_gateway(
+                "young",
+                1,
+                "b.example.com",
+                with_ca("ca"),
+            ))
+            .rt(catch_all("r", "young", 0, "web"))
+            .run();
+        for gw in ["old", "young"] {
+            assert_eq!(
+                listener_cond(&d, gw, "https", "Accepted"),
+                tf("True", "Accepted"),
+                "{gw}"
+            );
+        }
+        assert!(d.server_client_auth.is_empty());
+        assert_eq!(cert_auth(&d, "a.example.com"), None);
+        assert_eq!(
+            cert_auth(&d, "b.example.com"),
+            Some(ca_auth(cert_pem(), false))
+        );
+        // Pingap applies a certificate's validation without a restart.
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Programmed"),
+            tf("True", "Programmed")
+        );
+
+        // Both ask for validation with other CAs: the older one keeps the server's,
+        // the newer one sets its own on its certificate.
+        let d = w
+            .clone_world()
+            .gw(host_mtls_gateway("old", 0, "a.example.com", with_ca("ca")))
+            .gw(host_mtls_gateway(
+                "young",
+                1,
+                "b.example.com",
+                with_ca("other"),
+            ))
+            .run();
+        for gw in ["old", "young"] {
+            assert_eq!(
+                listener_cond(&d, gw, "https", "Accepted"),
+                tf("True", "Accepted"),
+                "{gw}"
+            );
+        }
+        assert_eq!(
+            d.server_client_auth,
+            BTreeMap::from([("https".to_string(), ca_auth(cert_pem(), false))])
+        );
+        // The older one sets it on its certificate as well, so it keeps it there when
+        // the server's changes.
+        assert_eq!(
+            cert_auth(&d, "a.example.com"),
+            Some(ca_auth(cert_pem(), false))
+        );
+        assert_eq!(cert_auth(&d, "b.example.com"), Some(ca_auth(&other, false)));
+
+        // A single Gateway with validation: on the server and on its certificate.
+        let d = w
+            .clone_world()
+            .gw(host_mtls_gateway("gw", 0, "a.example.com", with_ca("ca")))
+            .run();
+        assert_eq!(
+            d.server_client_auth,
+            BTreeMap::from([("https".to_string(), ca_auth(cert_pem(), false))])
+        );
+        assert_eq!(
+            cert_auth(&d, "a.example.com"),
+            Some(ca_auth(cert_pem(), false))
+        );
+
+        // Without the option, they conflict as before.
+        let mut off = w.clone_world();
+        off.options.client_auth_per_certificate = false;
+        let d = off
+            .gw(host_mtls_gateway("old", 0, "a.example.com", Value::Null))
+            .gw(host_mtls_gateway(
+                "young",
+                1,
+                "b.example.com",
+                with_ca("ca"),
+            ))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted"),
+            tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
+        );
+        assert!(d.certificates.values().all(|c| c.client_auth.is_none()));
+    }
+
+    #[test]
+    fn per_certificate_validation_needs_hostnames_that_do_not_overlap() {
+        let mut w = World::new();
+        w.options.client_auth_per_certificate = true;
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let with_ca = json!({"default": validation(json!([ca_ref("ca")]))});
+
+        // A listener without hostname overlaps every hostname.
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway("old", 0, Value::Null))
+            .gw(host_mtls_gateway(
+                "young",
+                1,
+                "b.example.com",
+                with_ca.clone(),
+            ))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted"),
+            tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
+        );
+        let message = listener_message(&d, "young", "https", "Accepted");
+        assert!(message.contains("overlapping hostname"), "{message}");
+        assert!(message.contains("https of Gateway ns/old"), "{message}");
+        assert!(d.certificates.values().all(|c| c.client_auth.is_none()));
+
+        // And the other way round: it can not set validation on a certificate.
+        let d = w
+            .clone_world()
+            .gw(mtls_gateway("old", 0, with_ca.clone()))
+            .gw(host_mtls_gateway("young", 1, "b.example.com", Value::Null))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "old", "https", "Accepted"),
+            tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
+        );
+        let message = listener_message(&d, "old", "https", "Accepted");
+        assert!(message.contains("no hostname"), "{message}");
+
+        // A wildcard overlaps the names under it.
+        let d = w
+            .clone_world()
+            .gw(host_mtls_gateway("old", 0, "*.example.com", Value::Null))
+            .gw(host_mtls_gateway(
+                "young",
+                1,
+                "b.example.com",
+                with_ca.clone(),
+            ))
+            .run();
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted"),
+            tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
+        );
+
+        // The same hostname with the same validation does not conflict.
+        let d = w
+            .clone_world()
+            .gw(host_mtls_gateway("old", 0, "a.example.com", Value::Null))
+            .gw(host_mtls_gateway(
+                "mid",
+                1,
+                "b.example.com",
+                with_ca.clone(),
+            ))
+            .gw(host_mtls_gateway(
+                "young",
+                2,
+                "b.example.com",
+                with_ca.clone(),
+            ))
+            .run();
+        for gw in ["old", "mid", "young"] {
+            assert_eq!(
+                listener_cond(&d, gw, "https", "Accepted"),
+                tf("True", "Accepted"),
+                "{gw}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_certificate_validation_counts_tls_terminate_listeners() {
+        // A TLS listener in Terminate mode shares Pingap's certificate store: a
+        // certificate's validation would apply to its stream too.
+        let mut term = tls_listener("term", 9443, Some("b.example.com"), "Terminate");
+        term["tls"]["certificateRefs"] = json!([{"name": "tls"}]);
+        let mut w = l4_world()
+            .gw(gateway("ns", "streams", 0, json!([term])))
+            .gw(host_mtls_gateway("old", 1, "a.example.com", Value::Null))
+            .gw(host_mtls_gateway(
+                "young",
+                2,
+                "b.example.com",
+                json!({"default": validation(json!([ca_ref("ca")]))}),
+            ));
+        w.options.client_auth_per_certificate = true;
+        w.secret("ns", "tls");
+        w.ca_map("ns", "ca", cert_pem());
+        let d = w.run();
+        assert_eq!(
+            listener_cond(&d, "young", "https", "Accepted"),
+            tf("False", REASON_CLIENT_VALIDATION_CONFLICT)
+        );
+        let message = listener_message(&d, "young", "https", "Accepted");
+        assert!(message.contains("term of Gateway ns/streams"), "{message}");
     }
 
     #[test]

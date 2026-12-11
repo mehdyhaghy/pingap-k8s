@@ -33,7 +33,7 @@
 //!
 //! The end-to-end tests 1–18 and 33 are in [`spec`] (`spec::e2e_01_initial_sync` ...
 //! `spec::e2e_18_service_target_recreated`, `spec::e2e_33_external_name_upstream`); filter
-//! with e.g. `scripts/e2e-run.sh e2e_04`. The tests 19–32 and 34–44 of the Gateway API
+//! with e.g. `scripts/e2e-run.sh e2e_04`. The tests 19–32 and 34–45 of the Gateway API
 //! provider are in [`gateway`] (`gateway::e2e_19_gateway_class_status` ...,
 //! `gateway::e2e_34_misdirected_request_on_reused_connection`,
 //! `gateway::e2e_35_misdirected_websocket_and_keepalive`,
@@ -41,8 +41,13 @@
 //! `gateway::e2e_38_generated_server`, `gateway::e2e_39_session_persistence`,
 //! `gateway::e2e_40_cert_manager_listener_set`, `gateway::e2e_41_retry_codes`,
 //! `gateway::e2e_42_tls_and_tcp_routes`, `gateway::e2e_43_cors`,
-//! `gateway::e2e_44_frontend_client_certificate_validation`). Tests 36, 37 and 40 need
-//! cert-manager and skip without it: `E2E_CERT_MANAGER=1 scripts/e2e-run.sh cert_manager`.
+//! `gateway::e2e_44_frontend_client_certificate_validation`,
+//! `gateway::e2e_45_client_certificate_validation_per_certificate`). Tests 36, 37 and 40
+//! need cert-manager and skip without it: `E2E_CERT_MANAGER=1 scripts/e2e-run.sh
+//! cert_manager`. Test 45 needs a Pingap release after 0.17.0 built with OpenSSL and skips
+//! without `E2E_CLIENT_AUTH_NEXT=1`, which also makes test 44 check that a validation
+//! change applies without a Pingap restart:
+//! `E2E_PINGAP_TAG=<tag> E2E_CLIENT_AUTH_NEXT=1 scripts/e2e-run.sh client_certificate`.
 
 // Helpers are shared with the tests in [`spec`]; not every one is used by every test.
 #![allow(dead_code)]

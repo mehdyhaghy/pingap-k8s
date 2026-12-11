@@ -1042,6 +1042,8 @@ fn options(u: &mut Unstructured<'_>) -> Result<TranslateOptions> {
         l4_routes: false,
         streams: Vec::new(),
         server_ports: BTreeMap::new(),
+        client_auth_hot_reload: u.arbitrary()?,
+        client_auth_per_certificate: u.arbitrary()?,
         generate_servers: if rarely(u, 2)? {
             Some(ServerGeneration {
                 listen: "[::]".into(),

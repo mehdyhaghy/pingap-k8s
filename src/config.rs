@@ -210,6 +210,16 @@ pub struct GatewaySettings {
     /// (TLS Passthrough and HTTPS on one port: the stream's `upstream` forwards to the
     /// server). TLS and TCP listeners stay on the stream of the listener port.
     pub server_ports: BTreeMap<u16, u16>,
+    /// Pingap applies a server's client certificate validation without a restart (a
+    /// release after 0.17.0, OpenSSL or rustls build): an HTTPS listener whose
+    /// validation changed is `Programmed` without waiting for the Pingap pods to
+    /// restart.
+    pub client_auth_hot_reload: bool,
+    /// An HTTPS listener whose client certificate validation differs from the one of a
+    /// Pingap server it shares sets it on the certificates of its hostname instead of
+    /// being refused (a Pingap release after 0.17.0, OpenSSL build only: the rustls
+    /// build refuses the config).
+    pub client_auth_per_certificate: bool,
 }
 
 /// `[gateway.generate_servers]`: a listener port of the shared group without a Pingap
@@ -268,6 +278,8 @@ struct RawGateway {
     l4_routes: bool,
     streams: Vec<String>,
     server_ports: Vec<String>,
+    client_auth_hot_reload: bool,
+    client_auth_per_certificate: bool,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +336,8 @@ impl Default for RawGateway {
             l4_routes: false,
             streams: Vec::new(),
             server_ports: Vec::new(),
+            client_auth_hot_reload: false,
+            client_auth_per_certificate: false,
         }
     }
 }
@@ -830,6 +844,8 @@ fn build_gateway(
         l4_routes: raw.l4_routes,
         streams,
         server_ports,
+        client_auth_hot_reload: raw.client_auth_hot_reload,
+        client_auth_per_certificate: raw.client_auth_per_certificate,
     }))
 }
 
@@ -1758,6 +1774,8 @@ target = "service"
                 l4_routes: false,
                 streams: vec![],
                 server_ports: BTreeMap::new(),
+                client_auth_hot_reload: false,
+                client_auth_per_certificate: false,
             })
         );
     }
@@ -2056,6 +2074,19 @@ addresses = ["192.0.2.9"]
         )
         .unwrap();
         assert!(c.gateway.unwrap().session_persistence);
+    }
+
+    #[test]
+    fn gateway_client_auth_options() {
+        let c = Config::from_toml_str(
+            "[etcd]\nurl = \"etcd://e:2379/p\"\n[gateway]\nenabled = true\n\
+             client_auth_hot_reload = true\nclient_auth_per_certificate = true\n",
+            "edge",
+        )
+        .unwrap();
+        let gateway = c.gateway.unwrap();
+        assert!(gateway.client_auth_hot_reload);
+        assert!(gateway.client_auth_per_certificate);
     }
 
     #[test]

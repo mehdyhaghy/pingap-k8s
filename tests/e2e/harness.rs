@@ -92,6 +92,10 @@ pub struct Env {
     pub etcd: Etcd,
     pub pingap: Pingap,
     pub load: Load,
+    /// `E2E_CLIENT_AUTH_NEXT=1` (scripts/e2e-up.sh): the controller runs with
+    /// `client_auth_hot_reload` and `client_auth_per_certificate`, for a Pingap release
+    /// after 0.17.0 built with OpenSSL.
+    pub client_auth_next: bool,
 }
 
 impl Env {
@@ -170,6 +174,7 @@ impl Env {
             etcd,
             pingap,
             load,
+            client_auth_next: state.get("E2E_CLIENT_AUTH_NEXT").is_ok_and(|v| v == "1"),
             state,
         })
     }

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `[gateway] client_auth_hot_reload` (chart: `gateway.clientAuthHotReload`, off by default): for
+  a Pingap that applies a server's `tls_client_ca` and `tls_client_auth` without a restart (a
+  release after 0.17.0), HTTPS listeners with client certificate validation are `Programmed`
+  without waiting for the Pingap pods to restart.
+- `[gateway] client_auth_per_certificate` (chart: `gateway.clientAuthPerCertificate`, off by
+  default): an HTTPS listener whose client certificate validation differs from the one of a
+  shared Pingap server sets it on the certificates of its hostname instead of getting
+  `ClientCertificateValidationConflict`, when no listener with another validation has an
+  overlapping hostname. Needs a Pingap release after 0.17.0 built with OpenSSL.
+
 - Release gate: a release also runs the e2e tests against Pingap's rustls build
   (`<pinned tag>-rustls-full`); day to day, CI and development use the default OpenSSL build.
   `gh workflow run ci -f rustls-gate=true` runs it by hand.

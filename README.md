@@ -348,6 +348,8 @@ drain_terminating = true # every [defaults] key but resync can be set per upstre
 | `gateway.generate_servers` | off | `[gateway.generate_servers]` with `enabled`, `listen` (`[::]`), `exclude_ports`, `pingap_namespace` (the controller's namespace) and `pingap_selector` (required): [generated servers](#generated-servers) |
 | `gateway.l4_routes` | `false` | TLS and TCP listeners, TLSRoutes and TCPRoutes on Pingap streams ([TLSRoute and TCPRoute](#tlsroute-and-tcproute)). Changing it needs a controller restart |
 | `gateway.streams` | `[]` | shared Pingap streams TLS and TCP listeners may be mapped onto; empty: every stored stream not in a group. A `[[gateway.groups]]` entry takes `streams` too |
+| `gateway.client_auth_hot_reload` | `false` | Pingap applies a server's client certificate validation without a restart (a Pingap release after 0.17.0): listeners are `Programmed` without waiting for a Pingap restart ([Client certificate validation](#client-certificate-validation)) |
+| `gateway.client_auth_per_certificate` | `false` | a listener whose client certificate validation differs from the one of a shared server sets it on the certificates of its hostname instead (a Pingap release after 0.17.0, OpenSSL build only) ([Client certificate validation](#client-certificate-validation)) |
 | `gateway.serverPorts` | `[]` | `[{ port, targetPort }]`: the shared Pingap server on `targetPort` serves the HTTP and HTTPS listeners on `port` ([TLS Passthrough and HTTPS on one port](#tls-passthrough-and-https-on-one-port)); config `server_ports = ["443:10443"]` |
 
 - `<name>` is the Pingap upstream name (`[A-Za-z0-9_-]+`). `<port>` is a Service port **name** or
@@ -785,8 +787,11 @@ bundle) becomes the `tls_client_ca` of the Pingap servers the listener is on. `A
 writes `tls_client_auth = "require"`: a client without a valid certificate fails the TLS
 handshake.
 
-- Pingap applies these settings when it starts: until then the listener is `Programmed=False`
-  with reason `Pending`. Restart the Pingap pods. Turning validation off also needs a restart.
+- Pingap 0.17.0 applies these settings when it starts: until then the listener is
+  `Programmed=False` with reason `Pending`. Restart the Pingap pods. Turning validation off also
+  needs a restart. A later Pingap applies them without a restart: set
+  `gateway.client_auth_hot_reload = true` (chart: `gateway.clientAuthHotReload`) and the
+  listener is `Programmed` once the setting is written.
 - The setting is per Pingap server, so validation is only set when all HTTPS listeners on a
   server ask for the same one. A listener that asks for none always wins, so turning validation
   on for one Gateway never takes a shared server away from the others; otherwise the oldest
@@ -795,6 +800,19 @@ handshake.
   Give a Gateway with its own validation a [server group](#server-groups) or a
   [generated server](#generated-servers). A server whose `tls_client_ca` was set by hand is
   never changed: a listener that asks for validation on it is not accepted.
+- With `gateway.client_auth_per_certificate = true` (chart: `gateway.clientAuthPerCertificate`),
+  a listener that does not get its validation on a shared server sets it on the certificates of
+  its hostname instead (`tls_client_ca` and `tls_client_auth` of `[certificates.*]`), so
+  Gateways with different hostnames can share port 443 with a client CA each. A listener that
+  gets its validation on the server sets it on its certificates as well, so it stays in place
+  when the server's changes. Pingap's
+  certificate store is one for all ports, so this needs a hostname that no other listener with
+  another validation overlaps, on any port (a listener without hostname overlaps every
+  hostname, `*.example.com` overlaps `a.example.com`, and TLS listeners in `Terminate` mode
+  count as asking for none). Otherwise the listener is still not accepted. Pingap answers 421
+  when a request's `Host` belongs to another validation than its SNI. Needs a Pingap release
+  after 0.17.0 built with OpenSSL (the default image): the rustls build refuses certificates
+  with these settings, and older releases ignore them.
 - The controller marks the CA it writes with a first line `# pingap-k8s client CA, written
   <time>`; it removes only a CA with that mark.
 - `AllowInsecureFallback` writes `tls_client_auth = "optional"` and sets the Gateway condition

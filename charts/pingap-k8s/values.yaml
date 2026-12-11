@@ -129,6 +129,16 @@ gateway:
   # port and TLS termination (global_certificates). Empty: every stored stream.
   # Streams the controller generates (generateServers) are always mapped onto.
   streams: []
+  # Pingap applies a server's client certificate validation (spec.tls.frontend)
+  # without a restart: a Pingap release after 0.17.0. Listeners are Programmed
+  # without waiting for the Pingap pods to restart (README, "Client certificate
+  # validation").
+  clientAuthHotReload: false
+  # A listener whose client certificate validation differs from the one of a
+  # shared Pingap server sets it on the certificates of its hostname instead of
+  # being refused. Needs a Pingap release after 0.17.0 built with OpenSSL (the
+  # default image); the rustls build refuses the config.
+  clientAuthPerCertificate: false
   # HTTP and HTTPS listener port -> port of the shared Pingap server that serves it,
   # e.g. [{ port: 443, targetPort: 10443 }]: TLS Passthrough and HTTPS on one port.
   # A stream on 443 sends the TLSRoute hostnames on as they are (sni_routes) and

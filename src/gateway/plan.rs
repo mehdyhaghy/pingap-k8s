@@ -1002,6 +1002,7 @@ mod tests {
                 is_default: false,
                 tls_cert: "cert".into(),
                 tls_key: "key".into(),
+                client_auth: None,
             },
         );
         case.location("k8s-shop-web-1", loc("web", "k8s-shop-legacy-80-ext-bbbb"));
@@ -1054,6 +1055,7 @@ mod tests {
                 is_default: false,
                 tls_cert: "cert".into(),
                 tls_key: "key".into(),
+                client_auth: None,
             },
         );
         case.converge(&mut fake);
@@ -1085,6 +1087,7 @@ mod tests {
             is_default: false,
             tls_cert: "cert".into(),
             tls_key: "key".into(),
+            client_auth: None,
         };
         let old = names::certificate_name(&secret, None);
         let new = names::certificate_name(&secret, Some("b.example.com"));

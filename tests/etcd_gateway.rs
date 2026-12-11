@@ -189,6 +189,7 @@ async fn apply_creates_and_removes_entries() {
             is_default: false,
             tls_cert: "cert".into(),
             tls_key: "key".into(),
+            client_auth: None,
         },
     );
     let outcome = converge(&w, &want).await;

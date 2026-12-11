@@ -31,6 +31,10 @@
 #                        in the cluster (slow, and rate-limited on Docker Hub); 0: always pull
 #   E2E_EXTRA_VALUES     extra Helm values files (space-separated), applied after
 #                        tests/e2e/values.yaml (scripts/soak.sh uses tests/soak/values.yaml)
+#   E2E_CLIENT_AUTH_NEXT=1  run the controller with gateway.clientAuthHotReload and
+#                        gateway.clientAuthPerCertificate (a Pingap release after
+#                        0.17.0 built with OpenSSL; set E2E_PINGAP_TAG): tests 44
+#                        and 45 check them
 #   E2E_CERT_MANAGER=1   also install cert-manager with its Gateway API integration
 #                        (e2e tests 36, 37 and 40; default 0: they skip)
 set -euo pipefail
@@ -189,6 +193,9 @@ done
 if [[ -n "${E2E_PINGAP_TAG:-}" ]]; then
   pingap_tag=(--set "pingap.image.tag=$E2E_PINGAP_TAG")
 fi
+if [[ "${E2E_CLIENT_AUTH_NEXT:-0}" == "1" ]]; then
+  extra_values+=(--set gateway.clientAuthHotReload=true --set gateway.clientAuthPerCertificate=true)
+fi
 helm upgrade --install "$RELEASE" "$ROOT/charts/pingap-k8s" \
   --namespace "$NS" --create-namespace \
   -f "$ROOT/tests/e2e/values.yaml" \
@@ -266,6 +273,7 @@ E2E_ECHO_DEPLOYMENT=echo
 E2E_ECHO_SERVICE=echo
 E2E_CLIENT_POD=e2e-client
 E2E_LOAD_POD=e2e-load
+E2E_CLIENT_AUTH_NEXT=${E2E_CLIENT_AUTH_NEXT:-0}
 EOF
 log "state written to $STATE_FILE"
 log "run the tests: PINGAP_K8S_E2E=1 cargo test --test e2e -- --test-threads=1"
